@@ -1,0 +1,70 @@
+# Build and test rarkit.
+#
+# Pull requests: run only when code, tests or build files change.
+# Pushes to main: always build and test on each host.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "cli/**"
+      - "tests/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/ci.yml"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install outside readers (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y --no-install-recommends ccache libarchive-tools 7zip
+
+      - name: Install ccache (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ccache
+
+      - name: Cache object files
+        if: runner.os != 'Windows'
+        uses: actions/cache@v5
+        with:
+          path: ~/.ccache
+          key: ccache-${{ matrix.os }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.os }}-
+
+      - name: Configure
+        shell: bash
+        run: |
+          extra=""
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            export CCACHE_DIR="$HOME/.ccache"
+            extra="-DCMAKE_C_COMPILER_LAUNCHER=ccache"
+          fi
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release $extra
+
+      - name: Build
+        shell: bash
+        run: CCACHE_DIR="$HOME/.ccache" cmake --build build --config Release
+
+      - name: Test
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            ctest --test-dir build -C Release --output-on-failure -R units
+          else
+            ctest --test-dir build -C Release --output-on-failure
+          fi

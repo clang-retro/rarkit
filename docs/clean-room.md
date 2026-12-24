@@ -1,0 +1,73 @@
+# Clean-room rules
+
+This file gives the rules for work on rarkit. The rules keep the code
+free to use under the MIT license.
+
+## Permitted sources
+
+You can use these sources:
+
+1. The RAR 5.0 technote that RARLAB publishes:
+   <https://www.rarlab.com/technote.htm>.
+2. Public standards that are not specific to RAR: CRC32 (IEEE 802.3),
+   BLAKE2s (RFC 7693), BLAKE2sp (the BLAKE2 paper), AES (FIPS 197),
+   PBKDF2 and HMAC-SHA256 (RFC 8018, RFC 2104, FIPS 180-4).
+3. The visible behavior of archive readers when they open archives that
+   rarkit made. For example: "unrar t" says "All OK", or bsdtar shows an
+   error message.
+
+Record each format fact and its source in
+[format-sources.md](format-sources.md) before you use it in code.
+
+## Prohibited sources
+
+Do not open, search, copy or translate:
+
+- The source code of UnRAR, RAR or WinRAR.
+- The source code of a program that reads or writes RAR data. This
+  includes the RAR code in libarchive, 7-Zip, unarr, dmc_unrar,
+  The Unarchiver and Rust or Go RAR crates.
+- Documents that were written from such source code. The gist
+  "RAR 5 Clean Room Spec" (bitplane) is an example: it says that it was
+  written from 7-Zip source, and the 7-Zip license says that its RAR
+  decoder was written from UnRAR source.
+- Disassembly or debugger traces of RAR, WinRAR or UnRAR.
+
+## Rules for RAR, WinRAR and UnRAR programs
+
+Clause 10 of the RAR license says that the RAR, WinRAR and UnRAR binary
+code and the UnRAR source "may not be used or reverse engineered to
+re-create the RAR compression algorithm" without written permission
+from win.rar GmbH.
+
+Thus:
+
+- You can use unrar to test archives that rarkit made with the store
+  method. This does not re-create the compression algorithm.
+- Do not use rar, WinRAR or unrar to make or study compressed data.
+- Do not run rar. It is a 40-day trial program. The tests use only
+  unrar, which is free.
+- Do not put any part of the RAR package in this repository or in CI
+  caches. CI does not download it.
+
+## Compression
+
+The compression method of RAR 5.0 has no public description from RARLAB.
+The technote tells readers to use the UnRAR source, which is prohibited
+above. Thus rarkit stores files without compression.
+
+A compression codec can be added only after one of these:
+
+- win.rar GmbH gives written permission, or
+- a lawyer approves a different plan.
+
+The codec interface in `src/codec.h` is ready for a new codec. The
+archive code does not change when a codec is added.
+
+## Note about the AI assistant
+
+An AI assistant wrote the first version of this code. Its training data
+can contain the source of UnRAR and of other RAR readers. The assistant
+used only the permitted sources above for the archive layout. Do not use
+the assistant to write a RAR compression codec, because it is not a
+clean-room author for that work.
