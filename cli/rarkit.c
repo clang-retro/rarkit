@@ -1,0 +1,521 @@
+/*
+ * rarkit command - create, list, test and extract RAR 5.0 archives.
+ *
+ *   rarkit a [-b] archive.rar path...   add files (stored)
+ *   rarkit l archive.rar                list entries
+ *   rarkit t archive.rar                test checksums
+ *   rarkit x [-y] archive.rar [dir]     extract
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "rarkit/rar5.h"
+
+#include "platform.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#  define PATH_SEP '\\'
+#else
+#  define PATH_SEP '/'
+#endif
+
+/* Exit codes. */
+enum { EXIT_OK = 0, EXIT_WARN = 1, EXIT_FATAL = 2, EXIT_CRC = 3, EXIT_USAGE = 7 };
+
+/* Show the command summary and return the usage exit code. */
+static int usage(void)
+{
+    fputs("rarkit - archiver for the RAR 5.0 format (stored files)\n"
+          "\n"
+          "usage:\n"
+          "  rarkit a [-b] archive.rar path...  create an archive\n"
+          "  rarkit l archive.rar               list the contents\n"
+          "  rarkit t archive.rar               test the checksums\n"
+          "  rarkit x [-y] archive.rar [dir]    extract the files\n"
+          "\n"
+          "  -b  store BLAKE2sp checksums, not CRC32\n"
+          "  -y  replace files that exist\n", stderr);
+    return EXIT_USAGE;
+}
+
+/* ------------------------------------------------------------- adding */
+
+/* State for the "a" command. */
+typedef struct add_ctx {
+    rk_writer   w;
+    const char *archive;
+    int         warnings;
+    rk_status   fatal;
+} add_ctx;
+
+/* Give file bytes to the writer. */
+static long file_source(void *ctx, void *buf, size_t len)
+{
+    FILE *fp = (FILE *)ctx;
+    size_t got = fread(buf, 1, len, fp);
+    if (got == 0 && ferror(fp))
+        return -1;
+    return (long)got;
+}
+
+/*
+ * Make the archive name of a host path: '/' separators, without a drive,
+ * leading separators, "." parts or ".." parts.
+ *   path - the host path.
+ *   out  - receives the name.
+ * Returns 0, or -1 if nothing is left of the name.
+ */
+static int archive_name(const char *path, char out[RK_NAME_MAX])
+{
+    size_t n = 0;
+    const char *p = path;
+
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+        p[1] == ':')
+        p += 2;
+    while (*p) {
+        const char *s = p;
+        size_t len;
+        while (*p && *p != '/' && *p != PATH_SEP)
+            p++;
+        len = (size_t)(p - s);
+        if (*p)
+            p++;
+        if (len == 0 || (len == 1 && s[0] == '.') ||
+            (len == 2 && s[0] == '.' && s[1] == '.'))
+            continue;
+        if (n + len + 2 >= RK_NAME_MAX)
+            return -1;
+        if (n)
+            out[n++] = '/';
+        memcpy(out + n, s, len);
+        n += len;
+    }
+    out[n] = 0;
+    return n ? 0 : -1;
+}
+
+static int add_path(add_ctx *a, const char *path);
+
+/* Context for one directory walk step. */
+typedef struct walk_ctx {
+    add_ctx    *a;
+    const char *dir;
+} walk_ctx;
+
+/* Add one directory member, then continue the walk. */
+static int add_child(void *ctx, const char *name)
+{
+    walk_ctx *wc = (walk_ctx *)ctx;
+    size_t dl = strlen(wc->dir), nl = strlen(name);
+    char *child = (char *)malloc(dl + nl + 2);
+    int rc;
+    if (!child)
+        return -1;
+    memcpy(child, wc->dir, dl);
+    if (dl && wc->dir[dl - 1] != '/' && wc->dir[dl - 1] != PATH_SEP)
+        child[dl++] = PATH_SEP;
+    memcpy(child + dl, name, nl + 1);
+    rc = add_path(wc->a, child);
+    free(child);
+    return rc;
+}
+
+/*
+ * Add one path to the archive. Directories are added with their contents.
+ *   a    - the command state.
+ *   path - the host path.
+ * Returns 0, or nonzero after a fatal error.
+ */
+static int add_path(add_ctx *a, const char *path)
+{
+    static rk_entry e;   /* large; one at a time, the walk does not nest it */
+    rk_fileinfo fi;
+    rk_status st;
+
+    if (rk_stat(path, &fi)) {
+        fprintf(stderr, "rarkit: cannot open %s\n", path);
+        a->warnings++;
+        return 0;
+    }
+    if (rk_same_file(path, a->archive))
+        return 0;
+
+    memset(&e, 0, sizeof e);
+    if (archive_name(path, e.name)) {
+        if (!fi.is_dir) {
+            fprintf(stderr, "rarkit: bad name %s\n", path);
+            a->warnings++;
+            return 0;
+        }
+    } else {
+        e.file_flags = RK_FFL_UTIME | (fi.is_dir ? RK_FFL_DIR : 0);
+        e.mtime = fi.mtime;
+        e.attributes = fi.attributes;
+        e.unpacked_size = fi.size;
+
+        if (fi.is_dir) {
+            st = rk_writer_add(&a->w, &e, NULL, NULL);
+        } else {
+            FILE *fp = fopen(path, "rb");
+            if (!fp) {
+                fprintf(stderr, "rarkit: cannot open %s\n", path);
+                a->warnings++;
+                return 0;
+            }
+            st = rk_writer_add(&a->w, &e, file_source, fp);
+            fclose(fp);
+        }
+        if (st != RK_OK) {
+            fprintf(stderr, "rarkit: %s: %s\n", path, rk_strerror(st));
+            a->fatal = st;
+            return 1;
+        }
+        printf("Adding  %s\n", e.name);
+    }
+
+    if (fi.is_dir) {
+        walk_ctx wc;
+        int rc;
+        wc.a = a;
+        wc.dir = path;
+        rc = rk_list_dir(path, add_child, &wc);
+        if (rc < 0) {
+            fprintf(stderr, "rarkit: cannot read directory %s\n", path);
+            a->warnings++;
+            return 0;
+        }
+        return rc;
+    }
+    return 0;
+}
+
+/* The "a" command. */
+static int cmd_add(int argc, char **argv)
+{
+    add_ctx a;
+    rk_hash hash = RK_HASH_CRC32;
+    FILE *fp;
+    int i = 0;
+    rk_status st;
+
+    if (i < argc && strcmp(argv[i], "-b") == 0) {
+        hash = RK_HASH_BLAKE2;
+        i++;
+    }
+    if (argc - i < 2)
+        return usage();
+
+    memset(&a, 0, sizeof a);
+    a.archive = argv[i++];
+    fp = fopen(a.archive, "wb");
+    if (!fp) {
+        fprintf(stderr, "rarkit: cannot create %s\n", a.archive);
+        return EXIT_FATAL;
+    }
+    st = rk_writer_open(&a.w, fp, hash);
+    for (; st == RK_OK && i < argc; i++)
+        if (add_path(&a, argv[i]))
+            st = a.fatal;
+    if (st == RK_OK)
+        st = rk_writer_close(&a.w);
+    if (fclose(fp) && st == RK_OK)
+        st = RK_E_IO;
+    if (st != RK_OK) {
+        fprintf(stderr, "rarkit: %s\n", rk_strerror(st));
+        remove(a.archive);
+        return EXIT_FATAL;
+    }
+    return a.warnings ? EXIT_WARN : EXIT_OK;
+}
+
+/* ------------------------------------------------- reading the archive */
+
+/* Called for each entry by for_each_entry. Returns an exit code. */
+typedef int (*entry_fn)(void *ctx, rk_reader *r, rk_entry *e);
+
+/*
+ * Open an archive and call fn for each file entry. Service entries
+ * (comments, quick open data, recovery records) are skipped.
+ *   path - the archive.
+ *   fn   - called for each file entry.
+ *   ctx  - passed to fn.
+ * Returns the highest exit code.
+ */
+static int for_each_entry(const char *path, entry_fn fn, void *ctx)
+{
+    static rk_entry e;
+    rk_reader r;
+    rk_status st;
+    int worst = EXIT_OK;
+    FILE *fp = fopen(path, "rb");
+
+    if (!fp) {
+        fprintf(stderr, "rarkit: cannot open %s\n", path);
+        return EXIT_FATAL;
+    }
+    st = rk_reader_open(&r, fp);
+    if (st == RK_E_UNSUPPORTED) {
+        fprintf(stderr, "rarkit: %s: RAR 4.x and encrypted-header archives "
+                "are not supported\n", path);
+        fclose(fp);
+        return EXIT_FATAL;
+    }
+    while (st == RK_OK) {
+        st = rk_reader_next(&r, &e);
+        if (st == RK_OK && e.head_type == RK_HEAD_FILE) {
+            int rc = fn(ctx, &r, &e);
+            if (rc > worst)
+                worst = rc;
+        }
+    }
+    if (st != RK_EOF) {
+        fprintf(stderr, "rarkit: %s: %s\n", path, rk_strerror(st));
+        worst = st == RK_E_CRC ? EXIT_CRC : EXIT_FATAL;
+    }
+    fclose(fp);
+    return worst;
+}
+
+/* Return a short text for the compression method of an entry. */
+static const char *method_name(const rk_entry *e)
+{
+    static const char *names[] = { "store", "m1", "m2", "m3", "m4", "m5", "m6", "m7" };
+    return names[RK_COMP_METHOD(e->comp_info)];
+}
+
+/* Print one line of the "l" command. */
+static int list_entry(void *ctx, rk_reader *r, rk_entry *e)
+{
+    time_t t = (time_t)e->mtime;
+    struct tm *tm = gmtime(&t);
+    char date[32] = "";
+    (void)r;
+    (void)ctx;
+    if ((e->file_flags & RK_FFL_UTIME) && tm)
+        strftime(date, sizeof date, "%Y-%m-%d %H:%M", tm);
+    printf("%12llu %12llu %-5s %-16s %s%s\n",
+           (unsigned long long)e->unpacked_size,
+           (unsigned long long)e->packed_size, method_name(e), date, e->name,
+           (e->file_flags & RK_FFL_DIR) ? "/" : "");
+    return EXIT_OK;
+}
+
+/* The "l" command. */
+static int cmd_list(int argc, char **argv)
+{
+    if (argc != 1)
+        return usage();
+    printf("%12s %12s %-5s %-16s %s\n", "Size", "Packed", "Meth", "Modified (UTC)", "Name");
+    return for_each_entry(argv[0], list_entry, NULL);
+}
+
+/*
+ * Report the result of unpacking one entry.
+ * Returns the exit code for the result.
+ */
+static int report(const rk_entry *e, rk_status st)
+{
+    if (st == RK_OK) {
+        printf("OK      %s\n", e->name);
+        return EXIT_OK;
+    }
+    if (st == RK_E_UNSUPPORTED) {
+        printf("SKIP    %s (%s, method %s)\n", e->name,
+               e->encrypted ? "encrypted" : "not supported", method_name(e));
+        return EXIT_WARN;
+    }
+    printf("ERROR   %s: %s\n", e->name, rk_strerror(st));
+    return st == RK_E_CRC ? EXIT_CRC : EXIT_FATAL;
+}
+
+/* Test one entry without writing it. */
+static int test_entry(void *ctx, rk_reader *r, rk_entry *e)
+{
+    (void)ctx;
+    if (e->file_flags & RK_FFL_DIR)
+        return EXIT_OK;
+    return report(e, rk_reader_unpack(r, e, NULL, NULL));
+}
+
+/* The "t" command. */
+static int cmd_test(int argc, char **argv)
+{
+    if (argc != 1)
+        return usage();
+    return for_each_entry(argv[0], test_entry, NULL);
+}
+
+/* ---------------------------------------------------------- extracting */
+
+typedef struct extract_ctx {
+    const char *dest;
+    int         overwrite;
+} extract_ctx;
+
+/*
+ * Check that an archive name is safe to extract below the target
+ * directory: not absolute, no "..", no empty parts, and on Windows
+ * no drive letters, backslashes or colons.
+ * Returns 1 if the name is safe.
+ */
+static int name_is_safe(const char *name)
+{
+    const char *p = name;
+    if (*p == 0 || *p == '/')
+        return 0;
+    while (*p) {
+        const char *s = p;
+        size_t len;
+        while (*p && *p != '/') {
+#ifdef _WIN32
+            if (*p == '\\' || *p == ':')
+                return 0;
+#endif
+            p++;
+        }
+        len = (size_t)(p - s);
+        if (len == 0 || (len == 2 && s[0] == '.' && s[1] == '.'))
+            return 0;
+        if (*p)
+            p++;
+    }
+    return 1;
+}
+
+/*
+ * Make the host path for an archive name below the target directory.
+ * Returns a new string, or NULL if out of memory.
+ */
+static char *host_path(const char *dest, const char *name)
+{
+    size_t dl = strlen(dest), nl = strlen(name), i;
+    char *out = (char *)malloc(dl + nl + 2);
+    if (!out)
+        return NULL;
+    memcpy(out, dest, dl);
+    if (dl && dest[dl - 1] != '/' && dest[dl - 1] != PATH_SEP)
+        out[dl++] = PATH_SEP;
+    for (i = 0; i <= nl; i++)
+        out[dl + i] = name[i] == '/' ? PATH_SEP : name[i];
+    return out;
+}
+
+/* Make each parent directory of a host path. Returns 0 on success. */
+static int make_parents(char *path, size_t skip)
+{
+    size_t i;
+    for (i = skip + 1; path[i]; i++) {
+        if (path[i] == PATH_SEP) {
+            int rc;
+            path[i] = 0;
+            rc = rk_mkdir(path);
+            path[i] = PATH_SEP;
+            if (rc)
+                return -1;
+        }
+    }
+    return 0;
+}
+
+/* Write unpacked bytes to the output file. */
+static int file_sink(void *ctx, const void *data, size_t len)
+{
+    return fwrite(data, 1, len, (FILE *)ctx) == len ? 0 : -1;
+}
+
+/* Extract one entry. */
+static int extract_entry(void *ctx, rk_reader *r, rk_entry *e)
+{
+    extract_ctx *x = (extract_ctx *)ctx;
+    int is_dir = (e->file_flags & RK_FFL_DIR) != 0;
+    uint32_t mtime = e->has_htime ? (uint32_t)(e->mtime_ns / 1000000000LL)
+                                  : e->mtime;
+    char *path;
+    rk_status st;
+    FILE *fp;
+    int rc;
+
+    if (!name_is_safe(e->name)) {
+        printf("SKIP    %s (unsafe name)\n", e->name);
+        return EXIT_WARN;
+    }
+    if (e->redir_type) {
+        printf("SKIP    %s (links are not extracted)\n", e->name);
+        return EXIT_WARN;
+    }
+    path = host_path(x->dest, e->name);
+    if (!path || make_parents(path, strlen(x->dest))) {
+        printf("ERROR   %s: cannot make directory\n", e->name);
+        free(path);
+        return EXIT_FATAL;
+    }
+
+    if (is_dir) {
+        rc = rk_mkdir(path) ? EXIT_FATAL : EXIT_OK;
+        if (rc == EXIT_OK)
+            rk_set_meta(path, mtime, e->attributes, e->host_os, 1);
+        free(path);
+        return rc;
+    }
+
+    if (!x->overwrite && (fp = fopen(path, "rb")) != NULL) {
+        fclose(fp);
+        printf("SKIP    %s (exists, use -y)\n", e->name);
+        free(path);
+        return EXIT_WARN;
+    }
+    fp = fopen(path, "wb");
+    if (!fp) {
+        printf("ERROR   %s: cannot create\n", e->name);
+        free(path);
+        return EXIT_FATAL;
+    }
+    st = rk_reader_unpack(r, e, file_sink, fp);
+    if (fclose(fp) && st == RK_OK)
+        st = RK_E_IO;
+    if (st == RK_OK)
+        rk_set_meta(path, mtime, e->attributes, e->host_os, 0);
+    else
+        remove(path);
+    free(path);
+    return report(e, st);
+}
+
+/* The "x" command. */
+static int cmd_extract(int argc, char **argv)
+{
+    extract_ctx x;
+    int i = 0;
+
+    x.overwrite = 0;
+    if (i < argc && strcmp(argv[i], "-y") == 0) {
+        x.overwrite = 1;
+        i++;
+    }
+    if (argc - i < 1 || argc - i > 2)
+        return usage();
+    x.dest = argc - i == 2 ? argv[i + 1] : ".";
+    if (rk_mkdir(x.dest)) {
+        fprintf(stderr, "rarkit: cannot make %s\n", x.dest);
+        return EXIT_FATAL;
+    }
+    return for_each_entry(argv[i], extract_entry, &x);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2 || argv[1][1] != 0)
+        return usage();
+    switch (argv[1][0]) {
+    case 'a': return cmd_add(argc - 2, argv + 2);
+    case 'l': return cmd_list(argc - 2, argv + 2);
+    case 't': return cmd_test(argc - 2, argv + 2);
+    case 'x': return cmd_extract(argc - 2, argv + 2);
+    default:  return usage();
+    }
+}
