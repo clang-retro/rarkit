@@ -17,6 +17,8 @@ add_library(rarkit
   src/checksum.c
   src/codec.c
   src/codec_rar5.c
+  src/codec_rar3.c
+  src/ppmd_h.c
   src/rar4.c
   src/rar5.c
   src/reader.c

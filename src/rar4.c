@@ -118,10 +118,115 @@ static size_t utf8_put(char *out, unsigned cp)
         out[1] = (char)(0x80 | (cp & 0x3F));
         return 2;
     }
-    out[0] = (char)(0xE0 | (cp >> 12));
-    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-    out[2] = (char)(0x80 | (cp & 0x3F));
-    return 3;
+    if (cp < 0x10000) {
+        out[0] = (char)(0xE0 | (cp >> 12));
+        out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (cp >> 18));
+    out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+/* Return 1 if the bytes are valid UTF-8 (no overlong forms checked). */
+static int is_utf8(const uint8_t *p, size_t len)
+{
+    size_t i = 0;
+    while (i < len) {
+        unsigned c = p[i], more;
+        if (c < 0x80)
+            more = 0;
+        else if ((c & 0xE0) == 0xC0)
+            more = 1;
+        else if ((c & 0xF0) == 0xE0)
+            more = 2;
+        else if ((c & 0xF8) == 0xF0)
+            more = 3;
+        else
+            return 0;
+        if (more > len - i - 1)
+            return 0;
+        for (i++; more > 0; more--, i++)
+            if ((p[i] & 0xC0) != 0x80)
+                return 0;
+    }
+    return 1;
+}
+
+/*
+ * Decode the encoded Unicode name that follows the zero byte.
+ *   name, name_len - the 8-bit name before the zero byte.
+ *   enc, enc_len   - the bytes after the zero byte.
+ *   w              - receives UTF-16 code units.
+ *   max            - room in w.
+ * Returns the number of code units.
+ *
+ * Source: the AI assistant's own knowledge (source "A"). The first byte
+ * is a high byte. Then each flags byte gives four 2-bit operations,
+ * from the high bits down:
+ *   0 - one byte: the code unit.
+ *   1 - one byte: the low byte; the high byte is the first byte.
+ *   2 - two bytes: the code unit, little-endian.
+ *   3 - a run from the 8-bit name. A count byte n: if n & 0x80, a
+ *       correction byte c follows and (n & 0x7F) + 2 units are
+ *       (name byte + c) & 0xFF with the high byte; else n + 2 units
+ *       are the name bytes.
+ */
+static size_t decode_unicode(const uint8_t *name, size_t name_len,
+                             const uint8_t *enc, size_t enc_len,
+                             uint16_t *w, size_t max)
+{
+    size_t ep = 0, dp = 0;
+    unsigned high = enc_len ? enc[ep++] : 0, flags = 0, flag_bits = 0;
+
+    while (ep < enc_len && dp < max) {
+        if (flag_bits == 0) {
+            flags = enc[ep++];
+            flag_bits = 8;
+        }
+        switch (flags >> 6) {
+        case 0:
+            if (ep >= enc_len)
+                return dp;
+            w[dp++] = enc[ep++];
+            break;
+        case 1:
+            if (ep >= enc_len)
+                return dp;
+            w[dp++] = (uint16_t)(enc[ep++] + (high << 8));
+            break;
+        case 2:
+            if (ep + 1 >= enc_len)
+                return dp;
+            w[dp++] = (uint16_t)(enc[ep] | (enc[ep + 1] << 8));
+            ep += 2;
+            break;
+        default: {
+            unsigned n;
+            if (ep >= enc_len)
+                return dp;
+            n = enc[ep++];
+            if (n & 0x80) {
+                unsigned corr;
+                if (ep >= enc_len)
+                    return dp;
+                corr = enc[ep++];
+                for (n = (n & 0x7F) + 2; n > 0 && dp < max && dp < name_len; n--, dp++)
+                    w[dp] = (uint16_t)(((name[dp] + corr) & 0xFF) + (high << 8));
+            } else {
+                for (n += 2; n > 0 && dp < max && dp < name_len; n--, dp++)
+                    w[dp] = name[dp];
+            }
+            break;
+        }
+        }
+        flags = (flags << 2) & 0xFF;
+        flag_bits -= 2;
+    }
+    return dp;
 }
 
 /*
@@ -135,21 +240,52 @@ static size_t utf8_put(char *out, unsigned cp)
  * With RK4_LHD_UNICODE and no zero byte, the name is UTF-8 (technote).
  * Otherwise the name is the bytes before the first zero byte. The
  * technote does not give their character set; rarkit reads them as code
- * page 437, the usual MS-DOS character set. The encoded Unicode name
- * after the zero byte is not described in the technote and is not used.
+ * page 437, the usual MS-DOS character set. With RK4_LHD_UNICODE, the
+ * encoded Unicode name after the zero byte is used instead (see
+ * decode_unicode).
+ *
+ * A Unix host writes the 8-bit name in its locale character set. If
+ * those bytes are valid UTF-8, rarkit reads them as UTF-8 (seen in
+ * archives from the wild).
  *
  * The separator is '\' for each host, also Unix (seen in archives from
  * the wild, see docs/format-sources.md).
  */
 static int decode_name(const uint8_t *p, size_t len, unsigned flags,
-                       char out[RK_NAME_MAX])
+                       unsigned host, char out[RK_NAME_MAX])
 {
     const uint8_t *zero = (const uint8_t *)memchr(p, 0, len);
     int utf8 = (flags & RK4_LHD_UNICODE) && !zero;
     size_t i, n = 0;
 
+    if (zero && (flags & RK4_LHD_UNICODE)) {
+        uint16_t w[RK_NAME_MAX];
+        size_t name_len = (size_t)(zero - p);
+        size_t nw = decode_unicode(p, name_len, zero + 1,
+                                   len - name_len - 1, w, RK_NAME_MAX);
+        for (i = 0; i < nw; i++) {
+            unsigned cp = w[i];
+            if (cp >= 0xD800 && cp < 0xDC00 && i + 1 < nw
+                && w[i + 1] >= 0xDC00 && w[i + 1] < 0xE000) {
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (w[i + 1] - 0xDC00);
+                i++;
+            }
+            if (cp == 0)
+                break;
+            if (n + 5 >= RK_NAME_MAX)
+                return -1;
+            if (cp == '\\')
+                out[n++] = '/';
+            else
+                n += utf8_put(out + n, cp);
+        }
+        out[n] = 0;
+        return 0;
+    }
     if (zero)
         len = (size_t)(zero - p);
+    if (host == RK4_HOST_UNIX && is_utf8(p, len))
+        utf8 = 1;   /* Unix hosts use the locale character set */
     for (i = 0; i < len; i++) {
         unsigned c = p[i];
         if (n + 4 >= RK_NAME_MAX)
@@ -234,7 +370,7 @@ static rk_status parse_file_header(rk_reader *r, long long pos,
 
     memset(e, 0, sizeof *e);
     e->format = RK_FORMAT_RAR4;
-    if (decode_name(h + name_pos, name_size, flags, e->name))
+    if (decode_name(h + name_pos, name_size, flags, h[15], e->name))
         return RK_E_FORMAT;
     e->packed_size = pack;
     e->unpacked_size = unp;

@@ -14,6 +14,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "codec.h"
+#include "lzbits.h"
 #include "rarkit/rar5.h"
 
 #include "bytes.h"
@@ -30,192 +31,15 @@
 #define RC          44    /* length slots for repeated distances */
 #define BC          20    /* bit length code */
 #define TABLE_MAX   (NC + DC_V1 + LDC + RC)
-#define MAX_BITS    15    /* longest Huffman code */
-#define QUICK_BITS  10    /* codes up to this length use one table read */
 
 #define MAX_MATCH        4200u        /* longest match with length bonus */
 #define MAX_FILTER_LEN   0x400000u    /* 4 MB */
 #define MAX_FILTERS      8192u
 #define MIN_WINDOW       0x40000u     /* 256 KB */
 #define FILTER_WINDOW    0x800000u    /* room for a 4 MB filter range */
-#define IN_BUF_SIZE      16384u       /* small enough for 16-bit hosts */
-#define IN_PAD           8u           /* zero bytes after the input data */
 
 /* Filter types. */
 enum { FILTER_DELTA = 0, FILTER_E8 = 1, FILTER_E8E9 = 2, FILTER_ARM = 3 };
-
-/* ---------------------------------------------------------- bit input */
-
-/*
- * Bit input. Bits are read from the most significant bit of each byte.
- * The buffer holds a window of the packed data; base is the packed
- * position of buf[0].
- */
-typedef struct bitin {
-    rk_read_fn in;
-    void      *in_ctx;
-    uint8_t   *buf;
-    size_t     len;      /* valid bytes in buf */
-    size_t     pos;      /* bit position in buf */
-    uint64_t   base;     /* packed position of buf[0] */
-    int        eof;
-    int        err;
-} bitin;
-
-/*
- * Make sure that at least need bytes after the current byte are in the
- * buffer, or that the input has ended. Bytes after the end read as zero.
- */
-static void bi_fill(bitin *b, size_t need)
-{
-    size_t byte = b->pos >> 3;
-    if (b->len - byte >= need || b->eof)
-        return;
-    memmove(b->buf, b->buf + byte, b->len - byte);
-    b->len -= byte;
-    b->base += byte;
-    b->pos &= 7;
-    while (b->len < IN_BUF_SIZE && !b->eof) {
-        long got = b->in(b->in_ctx, b->buf + b->len, IN_BUF_SIZE - b->len);
-        if (got < 0)
-            b->err = 1;
-        if (got <= 0)
-            b->eof = 1;
-        else
-            b->len += (size_t)got;
-    }
-    memset(b->buf + b->len, 0, IN_PAD);
-}
-
-/* Return the packed bit position. */
-static uint64_t bi_tell(const bitin *b)
-{
-    return b->base * 8 + b->pos;
-}
-
-/* Move to a packed byte position at or after the current position. */
-static void bi_seek_byte(bitin *b, uint64_t byte)
-{
-    uint64_t cur = bi_tell(b);
-    uint64_t skip = byte * 8 - cur;
-    while (skip > 0) {
-        size_t avail = (b->len * 8) - b->pos;
-        size_t n = skip < avail ? (size_t)skip : avail;
-        b->pos += n;
-        skip -= n;
-        if (skip > 0) {
-            if (b->eof) {
-                b->err = 1;
-                return;
-            }
-            bi_fill(b, IN_BUF_SIZE);
-        }
-    }
-}
-
-/* Return the next 16 bits without using them. */
-static unsigned bi_peek16(const bitin *b)
-{
-    const uint8_t *p = b->buf + (b->pos >> 3);
-    uint32_t v = ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
-    return (unsigned)((v >> (8 - (b->pos & 7))) & 0xFFFF);
-}
-
-/* Read n bits, 0 to 16. */
-static unsigned bi_get(bitin *b, unsigned n)
-{
-    unsigned v;
-    if (n == 0)
-        return 0;
-    v = bi_peek16(b) >> (16 - n);
-    b->pos += n;
-    return v;
-}
-
-/* Read n bits, 0 to 32. */
-static uint32_t bi_get32(bitin *b, unsigned n)
-{
-    uint32_t v = 0;
-    while (n > 16) {
-        v = (v << 16) | bi_get(b, 16);
-        n -= 16;
-    }
-    return (v << n) | bi_get(b, n);
-}
-
-/* ------------------------------------------------------------ Huffman */
-
-/* A canonical Huffman decoder. */
-typedef struct huff {
-    uint16_t quick[1u << QUICK_BITS];   /* symbol << 4 | length, or 0 */
-    uint32_t first[MAX_BITS + 1];       /* first code of each length */
-    uint16_t count[MAX_BITS + 1];       /* codes of each length */
-    uint16_t offset[MAX_BITS + 1];      /* index of the first symbol */
-    uint16_t syms[NC];                  /* symbols by length, then value */
-} huff;
-
-/*
- * Build a decoder from code lengths. Codes are given in order of length,
- * then in order of symbol value.
- *   h    - receives the decoder.
- *   lens - the code length of each symbol, 0 if not used.
- *   n    - the number of symbols.
- */
-static void huff_build(huff *h, const uint8_t *lens, unsigned n)
-{
-    uint32_t code = 0;
-    unsigned len, sym, k = 0;
-
-    memset(h->count, 0, sizeof h->count);
-    memset(h->quick, 0, sizeof h->quick);
-    for (sym = 0; sym < n; sym++)
-        h->count[lens[sym]]++;
-    h->count[0] = 0;
-
-    for (len = 1; len <= MAX_BITS; len++) {
-        code = (code + h->count[len - 1]) << 1;
-        h->first[len] = code;
-        h->offset[len] = (uint16_t)k;
-        for (sym = 0; sym < n; sym++)
-            if (lens[sym] == len)
-                h->syms[k++] = (uint16_t)sym;
-    }
-
-    /* Short codes go in the quick table: each code fills a range. */
-    for (len = 1; len <= QUICK_BITS; len++) {
-        unsigned i;
-        for (i = 0; i < h->count[len]; i++) {
-            uint32_t c = h->first[len] + i;
-            unsigned shift = QUICK_BITS - len;
-            uint32_t j, lo = c << shift, hi = (c + 1) << shift;
-            if (hi > (1u << QUICK_BITS))
-                break;   /* over-full code: the rest cannot be decoded */
-            for (j = lo; j < hi; j++)
-                h->quick[j] = (uint16_t)((h->syms[h->offset[len] + i] << 4) | len);
-        }
-    }
-}
-
-/* Decode one symbol. Returns -1 for a code that is not in the table. */
-static int huff_decode(bitin *b, const huff *h)
-{
-    unsigned v = bi_peek16(b) >> 1;   /* 15 bits */
-    unsigned q = h->quick[v >> (MAX_BITS - QUICK_BITS)];
-    unsigned len;
-
-    if (q) {
-        b->pos += q & 15;
-        return (int)(q >> 4);
-    }
-    for (len = QUICK_BITS + 1; len <= MAX_BITS; len++) {
-        uint32_t c = v >> (MAX_BITS - len);
-        if (c >= h->first[len] && c - h->first[len] < h->count[len]) {
-            b->pos += len;
-            return h->syms[h->offset[len] + (c - h->first[len])];
-        }
-    }
-    return -1;
-}
 
 /* -------------------------------------------------------------- state */
 
@@ -228,10 +52,7 @@ typedef struct filter {
 
 /* Decoder state. It is kept between the files of a solid archive. */
 typedef struct rar5_state {
-    uint8_t  *win;
-    size_t    win_size;     /* power of 2 */
-    uint64_t  pos;          /* stream position: bytes decoded */
-    uint64_t  written;      /* stream position: bytes given to the sink */
+    lzwin     w;            /* the window and the stream positions */
     uint64_t  file_start;   /* stream position of the current file */
     uint64_t  dist[4];      /* last distances, newest first */
     unsigned  last_len;
@@ -257,7 +78,7 @@ static void rar5_free(void *p)
     rar5_state *s = (rar5_state *)p;
     if (!s)
         return;
-    free(s->win);
+    free(s->w.buf);
     free(s->filters);
     free(s->fbuf);
     free(s);
@@ -316,17 +137,17 @@ static rk_status state_for_entry(const rk_unpack_args *a, rar5_state **out)
     if (want > (uint64_t)((size_t)-1 / 2))
         return RK_E_UNSUPPORTED;   /* larger than this host can address */
 
-    if (s && s->win_size < want)
+    if (s && s->w.size < want)
         return RK_E_UNSUPPORTED;   /* dictionary grows in a solid stream */
 
     if (!s) {
         s = (rar5_state *)calloc(1, sizeof *s);
         if (!s)
             return RK_E_NOMEM;
-        s->win_size = (size_t)want;
-        s->win = (uint8_t *)calloc(1, s->win_size);
+        s->w.size = (size_t)want;
+        s->w.buf = (uint8_t *)calloc(1, s->w.size);
         s->filters = (filter *)malloc(MAX_FILTERS * sizeof *s->filters);
-        if (!s->win || !s->filters) {
+        if (!s->w.buf || !s->filters) {
             rar5_free(s);
             return RK_E_NOMEM;
         }
@@ -335,7 +156,7 @@ static rk_status state_for_entry(const rk_unpack_args *a, rar5_state **out)
     }
     s->dc = (RK_COMP_VERSION(e->priv) == 1 && !(e->priv & 0x100000))
           ? DC_V1 : DC_V0;
-    s->file_start = s->pos;
+    s->file_start = s->w.pos;
     s->last_block = 0;
     s->nfilters = 0;
     *out = s;
@@ -449,33 +270,7 @@ static rk_status read_block_header(bitin *b, rar5_state *s)
 
 /* ------------------------------------------------------------- output */
 
-/* Copy len bytes from the window at a stream position, with wrap-around. */
-static void win_read(const rar5_state *s, uint64_t pos, uint8_t *dst, size_t len)
-{
-    size_t mask = s->win_size - 1;
-    size_t at = (size_t)(pos & mask);
-    size_t first = s->win_size - at;
-    if (first > len)
-        first = len;
-    memcpy(dst, s->win + at, first);
-    memcpy(dst + first, s->win, len - first);
-}
 
-/* Give window bytes from s->written to limit to the sink. */
-static rk_status emit(rar5_state *s, uint64_t limit, const rk_unpack_args *a)
-{
-    size_t mask = s->win_size - 1;
-    while (s->written < limit) {
-        size_t at = (size_t)(s->written & mask);
-        uint64_t n = s->win_size - at;
-        if (n > limit - s->written)
-            n = limit - s->written;
-        if (a->out(a->out_ctx, s->win + at, (size_t)n))
-            return RK_E_IO;
-        s->written += n;
-    }
-    return RK_OK;
-}
 
 /* Apply one filter to its data in buf. */
 static void apply_filter(const filter *f, uint8_t *buf, uint8_t *tmp,
@@ -548,16 +343,16 @@ static rk_status flush(rar5_state *s, uint64_t limit, const rk_unpack_args *a)
 {
     rk_status st = RK_OK;
 
-    if (limit > s->pos)
-        limit = s->pos;
+    if (limit > s->w.pos)
+        limit = s->w.pos;
     while (st == RK_OK && s->nfilters > 0) {
         filter *f = &s->filters[0];
         if (f->start >= limit)
             break;
-        if (f->start + f->len > s->pos)
-            return emit(s, f->start, a);   /* range not complete yet */
+        if (f->start + f->len > s->w.pos)
+            return lzw_emit(&s->w, f->start, a->out, a->out_ctx);   /* range not complete yet */
 
-        st = emit(s, f->start, a);
+        st = lzw_emit(&s->w, f->start, a->out, a->out_ctx);
         if (st != RK_OK)
             return st;
         if (s->fbuf_size < 2 * (size_t)f->len) {
@@ -569,16 +364,16 @@ static rk_status flush(rar5_state *s, uint64_t limit, const rk_unpack_args *a)
                 return RK_E_NOMEM;
             }
         }
-        win_read(s, f->start, s->fbuf, f->len);
+        lzw_read(&s->w, f->start, s->fbuf, f->len);
         apply_filter(f, s->fbuf, s->fbuf + f->len,
                      (uint32_t)(f->start - s->file_start));
         if (a->out(a->out_ctx, s->fbuf, f->len))
             return RK_E_IO;
-        s->written = f->start + f->len;
+        s->w.written = f->start + f->len;
         memmove(s->filters, s->filters + 1, (s->nfilters - 1) * sizeof *f);
         s->nfilters--;
     }
-    return emit(s, limit, a);
+    return lzw_emit(&s->w, limit, a->out, a->out_ctx);
 }
 
 /* ------------------------------------------------------------ symbols */
@@ -600,7 +395,7 @@ static rk_status read_filter(bitin *b, rar5_state *s)
     uint32_t start = read_filter_value(b);
     uint32_t len = read_filter_value(b);
 
-    f.start = s->pos + start;
+    f.start = s->w.pos + start;
     f.len = len;
     f.type = (uint8_t)bi_get(b, 3);
     f.channels = 0;
@@ -632,15 +427,6 @@ static unsigned slot_to_length(bitin *b, unsigned slot)
     return len + bi_get(b, bits);
 }
 
-/* Copy a match in the window. */
-static void copy_match(rar5_state *s, uint64_t dist, unsigned len)
-{
-    size_t mask = s->win_size - 1;
-    while (len--) {
-        s->win[s->pos & mask] = s->win[(s->pos - dist) & mask];
-        s->pos++;
-    }
-}
 
 /*
  * Read a match distance after its slot.
@@ -700,21 +486,18 @@ static rk_status rar5_unpack(const rk_unpack_args *a)
     st = state_for_entry(a, &s);
     if (st != RK_OK)
         return st;
-    end = e->size_unknown ? (uint64_t)-1 : s->pos + e->unpacked_size;
+    end = e->size_unknown ? (uint64_t)-1 : s->w.pos + e->unpacked_size;
 
-    memset(&b, 0, sizeof b);
-    b.in = a->in;
-    b.in_ctx = a->in_ctx;
     b.buf = (uint8_t *)malloc(IN_BUF_SIZE + IN_PAD);
     if (!b.buf) {
         st = RK_E_NOMEM;
         goto done;
     }
-    bi_fill(&b, IN_BUF_SIZE);
+    bi_init(&b, a->in, a->in_ctx);
     s->next_block = 0;
     st = read_block_header(&b, s);
 
-    while (st == RK_OK && s->pos < end) {
+    while (st == RK_OK && s->w.pos < end) {
         int sym;
 
         /* Next block at the end of this one. */
@@ -725,9 +508,9 @@ static rk_status rar5_unpack(const rk_unpack_args *a)
             continue;
         }
         /* Keep room in the window for the longest match. */
-        if (s->pos - s->written > s->win_size - MAX_MATCH) {
+        if (s->w.pos - s->w.written > s->w.size - MAX_MATCH) {
             st = flush(s, end, a);
-            if (st == RK_OK && s->pos - s->written > s->win_size - MAX_MATCH)
+            if (st == RK_OK && s->w.pos - s->w.written > s->w.size - MAX_MATCH)
                 st = RK_E_UNSUPPORTED;   /* filter range larger than window */
             if (st != RK_OK)
                 break;
@@ -743,8 +526,7 @@ static rk_status rar5_unpack(const rk_unpack_args *a)
             st = RK_E_FORMAT;
         } else if (sym < 256) {
             /* Literal byte. */
-            s->win[s->pos & (s->win_size - 1)] = (uint8_t)sym;
-            s->pos++;
+            lzw_put(&s->w, (uint8_t)sym);
         } else if (sym >= 262) {
             /* Match: length slot, then distance. Far matches are longer. */
             unsigned len = slot_to_length(&b, (unsigned)sym - 262);
@@ -761,23 +543,23 @@ static rk_status rar5_unpack(const rk_unpack_args *a)
                         len++;
                 }
             }
-            if (dist > s->pos || dist > s->win_size) {
+            if (dist > s->w.pos || dist > s->w.size) {
                 st = RK_E_FORMAT;
                 break;
             }
             push_distance(s, dist);
             s->last_len = len;
-            copy_match(s, dist, len);
+            lzw_copy(&s->w, dist, len);
         } else if (sym == 256) {
             st = read_filter(&b, s);
         } else if (sym == 257) {
             /* Repeat the last match. */
             if (s->last_len != 0) {
-                if (s->dist[0] == 0 || s->dist[0] > s->pos) {
+                if (s->dist[0] == 0 || s->dist[0] > s->w.pos) {
                     st = RK_E_FORMAT;
                     break;
                 }
-                copy_match(s, s->dist[0], s->last_len);
+                lzw_copy(&s->w, s->dist[0], s->last_len);
             }
         } else {
             /* 258 to 261: one of the last four distances, new length. */
@@ -788,27 +570,27 @@ static rk_status rar5_unpack(const rk_unpack_args *a)
                 s->dist[i] = s->dist[i - 1];
             s->dist[0] = dist;
             slot = huff_decode(&b, &s->rd);
-            if (slot < 0 || dist == 0 || dist > s->pos) {
+            if (slot < 0 || dist == 0 || dist > s->w.pos) {
                 st = RK_E_FORMAT;
                 break;
             }
             s->last_len = slot_to_length(&b, (unsigned)slot);
-            copy_match(s, dist, s->last_len);
+            lzw_copy(&s->w, dist, s->last_len);
         }
     }
 
     if (st == RK_OK) {
         if (e->size_unknown)
-            end = s->pos;
-        if (s->pos < end)
+            end = s->w.pos;
+        if (s->w.pos < end)
             st = RK_E_FORMAT;   /* the data ended early */
         else
             st = flush(s, end, a);
-        if (st == RK_OK && (s->written != end || s->nfilters != 0))
+        if (st == RK_OK && (s->w.written != end || s->nfilters != 0))
             st = RK_E_FORMAT;
     }
     /* A file can stop in a block; the bytes after it belong to no file. */
-    s->pos = s->written = end;
+    s->w.pos = s->w.written = end;
 
 done:
     free(b.buf);

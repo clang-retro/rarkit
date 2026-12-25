@@ -26,6 +26,11 @@
   `src/format.h`.
 - `codec.c`: the codec table and the store codec.
 - `codec_rar5.c`: RAR 5.0 decompression.
+- `codec_rar3.c`: RAR 2.9 decompression (RAR 3.x and 4.x archives).
+- `ppmd_h.c`: the PPMd variant H model and range decoder for
+  `codec_rar3.c`.
+- `lzbits.h`: the bit input, Huffman decoder and LZ window that both LZ
+  decoders use.
 
 ### Format modules
 
@@ -74,6 +79,25 @@ The window is the dictionary size, but smaller for a small file in an
 archive that is not solid. A big file gets at least 8 MB, so that a
 4 MB filter range fits. Each buffer comes from `malloc`.
 
+### RAR 2.9 decoder
+
+`codec_rar3.c` reads a list of blocks. An LZ block starts with Huffman
+tables. A PPM block starts with model parameters, then a range coder
+codes each byte with the PPMd variant H model (`ppmd_h.c`). In a PPM
+block, an escape byte starts a match, a filter, new tables or the end of
+the file.
+
+The window is always 4 MB, the largest RAR 2.9 dictionary. A filter is
+a small program in the data. rarkit does not run programs: it finds the
+six standard filters by the CRC32 of the program (x86 E8 and E8/E9,
+Itanium, delta, RGB and audio). A filter output goes to the sink in
+place of its range; the window keeps the unfiltered bytes.
+
+The PPMd model keeps its memory as one heap of 12-byte units, with
+32-bit offsets for links. The encoder starts the model again when its
+heap is full, so the decoder must use the same layout. All fields are
+read and written with `memcpy`, so the layout is the same on each host.
+
 ### How the writer gets the checksums
 
 The checksum of a file is known only after the file is read. The writer
@@ -100,7 +124,7 @@ fields have a fixed size. Thus the output must be seekable.
 | `units` | vint encoding, CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces. |
 | `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, empty directory), archives it as RAR 5.0 with CRC32, RAR 5.0 with BLAKE2sp and RAR 4.x, and extracts it with rarkit and with each installed outside reader (bsdtar, 7z, unrar). Each result must be equal to the source. A changed data byte must give exit code 3. |
 | `unsafe-names` | Names with `..`, a leading `/` or empty parts are not extracted. |
-| `corpus` | `rarkit t` on 37 archives from the libarchive test data, made by RAR. Each gives its expected exit code. Some archives are damaged on purpose. |
+| `corpus` | `rarkit t` on 71 archives from the libarchive and rarfile test data, made by RAR. Each gives its expected exit code. Some archives are damaged on purpose. |
 
 The RAR 5.0 reader was tested with 4,500 changed archives, and the RAR 4.x reader with 3,000, under
 AddressSanitizer and UndefinedBehaviorSanitizer, with and without
@@ -120,6 +144,10 @@ file cache.
 
 CRC32 was the hotspot, so it uses slicing-by-8. BLAKE2sp uses the
 portable C code. A later change can hash the 8 leaves with SIMD.
+
+The RAR 2.9 decoder unpacks a 230 MB text file (LZ and PPM blocks) in
+1.0 s, and 1 MB of random data in PPM blocks in 24 ms (about 45 MB/s;
+PPM is the slow case).
 
 The first RAR 5.0 decoder unpacks about 70 MB/s (a 90 KB ARM program,
 200 runs, process start time removed). A better measure needs larger

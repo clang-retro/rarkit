@@ -74,6 +74,45 @@ which is not clean-room. Each was checked by decoding the archives in
 | Delta, E8/E8E9 (file size constant 0x1000000) and ARM (BL, 0xEB) filter rules | `apply_filter` |
 | Dictionary size = 128 KB << bits 10-14 of the compression information; version 1 adds (size / 32) * bits 15-19; bit 20 means version 0 data. Source: T, not A | `dict_size`, `state_for_entry` |
 
+## RAR 2.9 compression (source A)
+
+Unpack versions 29 and 36. These facts come from the AI assistant's own
+knowledge (source **A**), not clean-room. Each was checked against the
+RAR 3.x archives in `tests/corpus` (CRC32 of each file).
+
+| Fact | Code |
+|------|------|
+| Tables start at a byte. Bit 0x8000 of the next 16 bits: a PPM block; else bit 0x4000 keeps the old lengths, and 2 bits are used | `src/codec_rar3.c`, `read_tables` |
+| 20 four-bit lengths of the length code, as in RAR 5.0; then 299 + 60 + 17 + 28 lengths; symbols 0-15 add to the old length (mod 16); 16/17 repeat the last length 3 + 3 bits / 11 + 7 bits times; 18/19 give zeros the same way | `read_tables` |
+| Main symbols: 0-255 literal, 256 end of block, 257 filter, 258 repeat the last match, 259-262 old distances 0-3 with a new length, 263-270 length-2 matches with short distances, 271-298 match length slots | `lz_step` |
+| Length slots: bases 0, 1, 2 ... 224 with 0 to 5 extra bits; a match adds 3, a repeat adds 2 | `ldecode`, `lbits` |
+| Distance slots: 4 with 0 bits, 2 each with 1 to 15 bits, 14 with 16 bits, 12 with 18 bits; slots above 9 take the low 4 bits from a 17-symbol table, where 16 means "the last low bits, 16 times" | `init_dist_tables`, `read_distance` |
+| Short distances for symbols 263-270: bases 0, 4, 8, 16, 32, 64, 128, 192 with 2, 2, 3, 4, 5, 6, 6, 6 bits | `sddecode`, `sdbits` |
+| Match length + 1 for distance >= 0x2000, + 1 more for >= 0x40000 | `lz_step` |
+| End of block: bit 1 means new tables; else bit 0, then 1 bit "new tables in the next file", and the file ends | `lz_step` |
+| PPM block: flags byte (bits 0-4 order, 0x20 new model with a memory byte in MB - 1, 0x40 new escape byte), then 4 range coder bytes. Order above 16 is 16 + (order - 16) * 3 | `ppmd_h_start_block` |
+| PPM escape byte (default 2), then: 0 new tables, 1 the escape byte, 2 end of file, 3 filter, 4 match (3 distance bytes + 2, 1 length byte + 32), 5 repeat the last byte (length byte + 4) | `ppm_step` |
+| Filter record: flags byte, length (flags & 7) + 1, 7 means one more byte + 7, 8 means 16 bits. Flags: 0x80 program number follows (0 resets the list), 0x40 start + 258, 0x20 length follows, 0x10 register mask (7 bits) and values, 0x08 global data | `read_filter_lz`, `add_filter` |
+| Numbers in a filter record: 2 bits select 4 bits, 8 bits (or -256 + 8 bits), 16 bits or 32 bits | `mb_number` |
+| Standard filter programs: first byte is the XOR of the others; CRC32 and length identify E8 (53, AD576887), E8E9 (57, 3CD7E57E), Itanium (120, 3769893F), delta (29, 0E06077D), RGB (149, 1C2C5DC8), audio (216, BC85E701) | `identify_program` |
+| Filter rules: register 4 = length, register 6 = file offset of the range; delta, RGB and audio use register 0 (and 1 for RGB); filter memory is 256 KB | `run_filter` |
+| A solid file continues the window, the filter programs, the tables (if the last file did not ask for new ones) and the PPM model | `state_for_entry`, `rar3_unpack` |
+| A solid file after a file that ended in a PPM block starts with a new block header (tables, or PPM parameters with a new range coder). Source: O, `rarfile/unicode.rar` in `tests/corpus`; the A source said that the range coder continues, which fails on this archive | `rar3_unpack` |
+
+## PPMd variant H (source A)
+
+The PPM model is PPMd variant H by Dmitry Shkarin, with the RAR range
+coder. These facts come from the AI assistant's own knowledge (source
+**A**). They were checked with `test_read_format_rar_ppmd_lzss_conversion.rar`
+(230 MB) and the other PPM archives in `tests/corpus`.
+
+| Fact | Code |
+|------|------|
+| Range coder: 32-bit low, code and range; normalize while (low ^ (low + range)) < 2^24, or range < 2^15 (then range = -low & (2^15 - 1)) | `src/ppmd_h.c`, `rc_normalize` |
+| Model memory: 12-byte units; 7/8 of the heap for units, the rest for text; 38 unit size classes (1, 2, 3, 4, 6, 8 ... 128 units) | `restart_model`, `ppmd_h_new` |
+| Free-block joining, allocation order and the model restart when memory is full | `glue_free_blocks`, `alloc_units_rare`, `update_model` |
+| Binary contexts, SEE contexts, escape estimates, rescaling and the successor update | `decode_bin_symbol`, `make_esc_freq2`, `rescale`, `create_successors` |
+
 ## RAR 1.5 to 4.x
 
 | Fact | Code | Source |
@@ -100,5 +139,7 @@ which is not clean-room. Each was checked by decoding the archives in
 | End of archive block: type 0x7B, flags 0x4000, size 7, bytes `C4 3D 7B 00 40 07 00`. Its HEAD_CRC is the low 16 bits of the CRC32 of bytes 2 to 6 | `src/rar4.c` | O: all 7 RAR 4.x archives in the libarchive test data end with this block |
 | unrar 7.12 shows an archive with UNP_VER 20 and METHOD 0x30 as "RAR 1.5(v20) -m0" | `src/rar4.c` | O: `unrar lt` |
 | Names use `\` between directories, also with HOST_OS 3 (Unix) | `src/rar4.c` | O: `testdir\test.txt` with HOST_OS 3 in `test_read_format_rar.rar` (libarchive test data) |
+| With flag 0x200, the bytes after the zero byte are an encoded Unicode name: a high byte, then flag bytes with four 2-bit operations each (byte, byte + high byte, 16-bit unit, run from the 8-bit name) | `src/rar4.c`, `decode_unicode` | A |
+| A Unix host writes UTF-8 names without flag 0x200 | `src/rar4.c` | O: `abcdefghijklmnopqrs` + "テスト" in `test_read_format_rar_unicode.rar`, HOST_OS 3 |
 | Names that are not UTF-8 use code page 437 | `src/rar4.c` | Assumption: the usual MS-DOS character set. Not in T4 |
 | Code page 437 to Unicode table | `src/rar4.c` | S: IBM code page 437, table made with Python's `cp437` codec |
