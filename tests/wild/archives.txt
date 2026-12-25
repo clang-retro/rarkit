@@ -1,0 +1,13 @@
+# url sha256 expected-exit
+https://www.sac.sk/download/sk_made/demosrc3.rar eb9aadbbbe746470bd5296675fc248bb67f874e12319d05c3545ce1ec2dc740f 0
+https://www.sac.sk/download/utiltext/anvi10.rar 22f65fdbab32c3ffbbea810b1e33332850ba4796e341fd731a9bb2ed7c67bc94 0
+https://www.sac.sk/download/utiltask/veb_475.rar ee3a20bea6a4445b236ea57fd5146ef8e5c8c3eb8b03f037100adfd7d730d699 0
+https://www.sac.sk/download/utilfile/abook223.rar a61dc3cff0cc585b025bf800f43662bd54d2ecc07d93acbdd3d81188cd370080 0
+https://www.sac.sk/download/utilfile/astrct13.rar 82352e23067e54c76627ecab5517956943a2b61374144f102771b134b7e9331a 0
+https://www.sac.sk/download/utildiag/informer.rar 9302a6b37aee00cf90322001d1c190d0f9efcd0e75aaa9dd7ef6f6b21d34656e 0
+https://www.sac.sk/download/sk_made/arch26.rar f3b61e7b418fd8723b317969fd6982dcf23d8f9b06cfd7b9a8f8432a14c46136 0
+https://www.sac.sk/download/utilfile/alcopy12.rar efd97944f90098fcc1f09e757f14f7a266269e9cfccfc789e79dc368eceeacfb 0
+http://cd.textfiles.com/hobbesos29709/disk1/BBS/CONO005C.RAR 577617b87214379931ffe6bd78cae27e797b073ca1735cd165dc9de611449537 0
+http://cd.textfiles.com/hobbesos29709/disk1/BBS/CONP005C.RAR ad06642ddf9d08bc524e20ebc98f2fc2d1f4ea03b4e9e15dfe6dbc4cc23fad93 0
+http://cd.textfiles.com/hobbesos29709/disk1/BBS/CONR005C.RAR d7f85d274342bb66e9dbd3c5e26ebf6f3fb48d252fc1a87090883a99d1e94b09 0
+http://cd.textfiles.com/cavebbsfiles/BBS/YANK108.RAR f5bbcada75c9507214312adec79b70217c542ceba11452a28f1b83575ba5b011 0

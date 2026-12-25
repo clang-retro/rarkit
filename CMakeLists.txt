@@ -18,6 +18,8 @@ add_library(rarkit
   src/codec.c
   src/codec_rar5.c
   src/codec_rar3.c
+  src/codec_rar2.c
+  src/codec_rar15.c
   src/ppmd_h.c
   src/rar4.c
   src/rar5.c

@@ -74,6 +74,37 @@ which is not clean-room. Each was checked by decoding the archives in
 | Delta, E8/E8E9 (file size constant 0x1000000) and ARM (BL, 0xEB) filter rules | `apply_filter` |
 | Dictionary size = 128 KB << bits 10-14 of the compression information; version 1 adds (size / 32) * bits 15-19; bit 20 means version 0 data. Source: T, not A | `dict_size`, `state_for_entry` |
 
+## RAR 1.5 compression (source A)
+
+Unpack version 15. These facts come from the AI assistant's own
+knowledge (source **A**), not clean-room. They were checked with the
+RAR 1.5 archives in `tests/wild/archives.txt` and
+`tests/corpus/rarfile/rar15-comment.rar` (CRC32 of each file).
+
+| Fact | Code |
+|------|------|
+| Fixed prefix codes L1, L2 and HF0 to HF4: shortest length, the first 16-bit value of each longer length, and the first symbol of each length | `src/codec_rar15.c`, `decode_num` |
+| Adaptive lists: bytes (`chset`), short distances (`chset_a`), long distances (`chset_b`) and flags bytes (`chset_c`); each entry has a use counter in its low byte; 7 groups of 32 entries | `init_huff`, `corr_huff` |
+| A flags byte gives 1 or 2 bits for each item: literal, long match or short match; the order of literal and long match depends on two counters | `step`, `get_flags_buf` |
+| Short match codes: two code sets, chosen by an average of short lengths; code 9 repeats the last match, 10-13 use the last 4 distances, 14 is a long length with a 15-bit distance; code 10 with length 0x101 switches the code of one entry | `short_lz` |
+| Long match: the length code and the distance code are chosen by averages; distance = (list entry high byte, 8 more bits) >> 1; length + 3, + 1 for distance >= max_dist3, + 8 for distance <= 256 | `long_lz` |
+| Run mode after 16 literals: a literal symbol 0 (next 16 bits > 0xFFF) is 256; place -1 means "end run mode" or a match of length 3 or 4 | `byte_decode` |
+| Start values: average place 0x3500, max_dist3 0x2001, counters 0x80 | `state_for_entry` |
+
+## RAR 2.0 compression (source A)
+
+Unpack versions 20 and 26. Source **A**, checked with the RAR 2.0
+archives in `tests/wild/archives.txt` (CRC32 of each file, solid
+archives and audio blocks included).
+
+| Fact | Code |
+|------|------|
+| Tables: bit 0x8000 audio block (then 2 bits: channels - 1), bit 0x4000 keep old lengths; 19 four-bit lengths; then 298 + 48 + 28 lengths (LZ) or 257 per channel (audio); 16 repeats the last length 3 + 2 bits times, 17/18 give 3 + 3 bits / 11 + 7 bits zeros | `src/codec_rar2.c`, `read_tables` |
+| Symbols: 0-255 literal, 256 repeat the last match, 257-260 old distances with a new length, 261-268 length-2 matches, 269 new tables, 270-297 length slots | `step` |
+| 48 distance slots up to 1 MB; length + 1 for distance >= 0x2000 and + 1 more for >= 0x40000; with an old distance, also + 1 for >= 0x101 | `ddecode2`, `step` |
+| Each match goes into a ring of 4 old distances | `match` |
+| Audio: prediction from the last sample, 4 last deltas and the delta of the other channel, with 5 weights from -16 to 16 that change every 32 samples by the smallest of 11 error sums | `decode_audio` |
+
 ## RAR 2.9 compression (source A)
 
 Unpack versions 29 and 36. These facts come from the AI assistant's own
@@ -141,5 +172,6 @@ coder. These facts come from the AI assistant's own knowledge (source
 | Names use `\` between directories, also with HOST_OS 3 (Unix) | `src/rar4.c` | O: `testdir\test.txt` with HOST_OS 3 in `test_read_format_rar.rar` (libarchive test data) |
 | With flag 0x200, the bytes after the zero byte are an encoded Unicode name: a high byte, then flag bytes with four 2-bit operations each (byte, byte + high byte, 16-bit unit, run from the 8-bit name) | `src/rar4.c`, `decode_unicode` | A |
 | A Unix host writes UTF-8 names without flag 0x200 | `src/rar4.c` | O: `abcdefghijklmnopqrs` + "テスト" in `test_read_format_rar_unicode.rar`, HOST_OS 3 |
+| In a solid archive, a RAR 2.0 table change can follow the last symbol of a file | `src/codec_rar2.c` | A, not seen in the test archives |
 | Names that are not UTF-8 use code page 437 | `src/rar4.c` | Assumption: the usual MS-DOS character set. Not in T4 |
 | Code page 437 to Unicode table | `src/rar4.c` | S: IBM code page 437, table made with Python's `cp437` codec |

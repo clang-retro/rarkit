@@ -47,10 +47,9 @@ rarkit does not extract links. It shows `SKIP` for each link.
 ## Limits
 
 - rarkit stores files without compression when it makes an archive.
-- rarkit extracts files that RAR 2.9 and later compressed (unpack
-  versions 29, 36 and 50). `l` shows the version, for example `m3 v29`.
-  A file that RAR 1.5 to 2.x compressed (`v15`, `v20`, `v26`) shows
-  `SKIP`.
+- rarkit extracts files that RAR 1.5 and later compressed (unpack
+  versions 15, 20, 26, 29, 36 and 50). `l` shows the version, for
+  example `m3 v29`.
 - RAR 3.x can attach a small program (a filter) to compressed data.
   rarkit knows the six standard filters that RAR uses. A file with a
   different filter shows `SKIP`.

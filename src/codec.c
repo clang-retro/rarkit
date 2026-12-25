@@ -79,7 +79,9 @@ const rk_codec rk_codec_store = {
 static const rk_codec *const codec_table[] = {
     &rk_codec_store,
     &rk_codec_rar5,
-    &rk_codec_rar3
+    &rk_codec_rar3,
+    &rk_codec_rar2,
+    &rk_codec_rar15
 };
 
 const rk_codec *rk_codec_find(const rk_entry *e)
