@@ -75,9 +75,8 @@ Sources:
 | MS-DOS date and time bit fields (year since 1980, month, day, hour, minute, second / 2) | `src/rar4.c` | S: Microsoft FAT specification, directory entry |
 | CRC polynomial 0xEDB88320; a 2-byte CRC is the low 16 bits | `src/rar4.c` | T4, application note 2 |
 | A file header CRC over the whole header (HEAD_TYPE to the end of HEAD_SIZE) is accepted by unrar 7.12 and 7-Zip. The technote text ("HEAD_TYPE to FILEATTR and file name") can also mean a shorter range, so the reader accepts both | `src/rar4.c` | O: `tests/roundtrip.sh` (rar4) |
-| An archive without an end block is accepted by unrar 7.12 and 7-Zip | `src/rar4.c` | O: `tests/roundtrip.sh` (rar4) |
+| End of archive block: type 0x7B, flags 0x4000, size 7, bytes `C4 3D 7B 00 40 07 00`. Its HEAD_CRC is the low 16 bits of the CRC32 of bytes 2 to 6 | `src/rar4.c` | O: all 7 RAR 4.x archives in the libarchive test data end with this block |
 | unrar 7.12 shows an archive with UNP_VER 20 and METHOD 0x30 as "RAR 1.5(v20) -m0" | `src/rar4.c` | O: `unrar lt` |
-| '/' separators with HOST_OS 3 (Unix) extract correctly in unrar 7.12 and 7-Zip | `src/rar4.c` | O: `tests/roundtrip.sh` (rar4) |
-| Names from MS-DOS, OS/2 and Windows hosts use `\` between directories | `src/rar4.c` | Assumption: the usual separator on these systems. Not in T4 |
+| Names use `\` between directories, also with HOST_OS 3 (Unix) | `src/rar4.c` | O: `testdir\test.txt` with HOST_OS 3 in `test_read_format_rar.rar` (libarchive test data) |
 | Names that are not UTF-8 use code page 437 | `src/rar4.c` | Assumption: the usual MS-DOS character set. Not in T4 |
 | Code page 437 to Unicode table | `src/rar4.c` | S: IBM code page 437, table made with Python's `cp437` codec |

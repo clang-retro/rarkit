@@ -137,9 +137,12 @@ static size_t utf8_put(char *out, unsigned cp)
  * technote does not give their character set; rarkit reads them as code
  * page 437, the usual MS-DOS character set. The encoded Unicode name
  * after the zero byte is not described in the technote and is not used.
+ *
+ * The separator is '\' for each host, also Unix (seen in archives from
+ * the wild, see docs/format-sources.md).
  */
 static int decode_name(const uint8_t *p, size_t len, unsigned flags,
-                       unsigned host, char out[RK_NAME_MAX])
+                       char out[RK_NAME_MAX])
 {
     const uint8_t *zero = (const uint8_t *)memchr(p, 0, len);
     int utf8 = (flags & RK4_LHD_UNICODE) && !zero;
@@ -151,8 +154,8 @@ static int decode_name(const uint8_t *p, size_t len, unsigned flags,
         unsigned c = p[i];
         if (n + 4 >= RK_NAME_MAX)
             return -1;
-        if (c == '\\' && host != RK4_HOST_UNIX)
-            out[n++] = '/';   /* MS-DOS, OS/2 and Windows separator */
+        if (c == '\\')
+            out[n++] = '/';
         else if (c < 0x80 || utf8)
             out[n++] = (char)c;
         else
@@ -231,7 +234,7 @@ static rk_status parse_file_header(rk_reader *r, long long pos,
 
     memset(e, 0, sizeof *e);
     e->format = RK_FORMAT_RAR4;
-    if (decode_name(h + name_pos, name_size, flags, h[15], e->name))
+    if (decode_name(h + name_pos, name_size, flags, e->name))
         return RK_E_FORMAT;
     e->packed_size = pack;
     e->unpacked_size = unp;
@@ -271,7 +274,7 @@ static rk_status rar4_read_entry(rk_reader *r, rk_entry *e)
             return RK_E_IO;
         got = fread(base, 1, sizeof base, r->fp);
         if (got == 0)
-            return RK_EOF;   /* the format has no end block in the technote */
+            return RK_EOF;   /* archives without an end block */
         if (got < RK4_BASE_SIZE)
             return RK_E_FORMAT;
         type = base[2];
@@ -279,6 +282,8 @@ static rk_status rar4_read_entry(rk_reader *r, rk_entry *e)
         size = get16(base + 5);
         if (size < RK4_BASE_SIZE)
             return RK_E_FORMAT;
+        if (type == RK4_HEAD_ENDARC)
+            return RK_EOF;   /* data after this block is not archive data */
 
         if (type == RK4_HEAD_FILE) {
             uint8_t *h;
@@ -349,10 +354,8 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     rk_status st;
 #ifdef _WIN32
     const unsigned host = RK4_HOST_WIN32;
-    const char sep = '\\';
 #else
     const unsigned host = RK4_HOST_UNIX;
-    const char sep = '/';
 #endif
 
     if (size > 0xFFFF)
@@ -384,7 +387,7 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
         rk_store_le32(h + 36, (uint32_t)(e->unpacked_size >> 32));
     }
     for (i = 0; i < name_len; i++)
-        h[name_pos + i] = (uint8_t)(e->name[i] == '/' ? sep : e->name[i]);
+        h[name_pos + i] = (uint8_t)(e->name[i] == '/' ? '\\' : e->name[i]);
 
     put16(h, head_crc(h + 2, size - 2));
     st = rk_write_all(w->fp, h, size);
@@ -392,11 +395,15 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     return st;
 }
 
-/* The technote describes no end block. */
+/* Write the end of archive block (see RK4_HEAD_ENDARC). */
 static rk_status rar4_write_end(rk_writer *w)
 {
-    (void)w;
-    return RK_OK;
+    uint8_t h[RK4_BASE_SIZE];
+    h[2] = RK4_HEAD_ENDARC;
+    put16(h + 3, RK4_HFL_SKIP_IF_UNKNOWN);
+    put16(h + 5, RK4_BASE_SIZE);
+    put16(h, head_crc(h + 2, RK4_BASE_SIZE - 2));
+    return rk_write_all(w->fp, h, sizeof h);
 }
 
 const rk_format_ops rk_rar4_ops = {

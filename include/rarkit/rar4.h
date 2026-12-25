@@ -29,7 +29,12 @@ enum {
     RK4_HEAD_SUB     = 0x77,
     RK4_HEAD_PROTECT = 0x78,
     RK4_HEAD_SIGN    = 0x79,
-    RK4_HEAD_NEWSUB  = 0x7A
+    RK4_HEAD_NEWSUB  = 0x7A,
+    /*
+     * End of archive. Not in the technote: seen in archives from the
+     * wild as the 7 bytes C4 3D 7B 00 40 07 00 (flags 0x4000, size 7).
+     */
+    RK4_HEAD_ENDARC  = 0x7B
 };
 
 /* Flags common to all blocks. */
