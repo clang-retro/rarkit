@@ -40,13 +40,20 @@ static rk_status copy_exact(rk_read_fn in, void *in_ctx, uint64_t size,
     return st;
 }
 
-/* Store codec: the data area is the unpacked data. */
-static rk_status store_unpack(rk_read_fn in, void *in_ctx, uint64_t packed,
-                              uint64_t unpacked, rk_sink_fn out, void *out_ctx)
+/* Store codec: accept entries with method 0 in each format. */
+static int store_accepts(const rk_entry *e)
 {
-    if (packed != unpacked)
+    return e->method == 0;
+}
+
+/* Store codec: the data area is the unpacked data. */
+static rk_status store_unpack(const rk_unpack_args *a)
+{
+    const rk_entry *e = a->entry;
+    if (!e->size_unknown && e->packed_size != e->unpacked_size)
         return RK_E_FORMAT;
-    return copy_exact(in, in_ctx, packed, (rk_write_fn)out, out_ctx);
+    return copy_exact(a->in, a->in_ctx, e->packed_size,
+                      (rk_write_fn)a->out, a->out_ctx);
 }
 
 /* Store codec: copy the source to the archive without change. */
@@ -66,24 +73,19 @@ static rk_status store_pack(rk_source_fn in, void *in_ctx, uint64_t unpacked,
 }
 
 const rk_codec rk_codec_store = {
-    "store", RK_FORMAT_RAR5, 0, 0, store_unpack, store_pack
+    "store", store_accepts, store_unpack, NULL, store_pack
 };
 
 static const rk_codec *const codec_table[] = {
-    &rk_codec_store
+    &rk_codec_store,
+    &rk_codec_rar5
 };
 
 const rk_codec *rk_codec_find(const rk_entry *e)
 {
     size_t i;
-
-    /* Stored data is the same in each format and version. */
-    if (e->method == 0)
-        return &rk_codec_store;
     for (i = 0; i < sizeof codec_table / sizeof codec_table[0]; i++)
-        if (codec_table[i]->format == e->format &&
-            codec_table[i]->method == e->method &&
-            codec_table[i]->version == e->version)
+        if (codec_table[i]->accepts(e))
             return codec_table[i];
     return NULL;
 }

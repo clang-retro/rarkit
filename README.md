@@ -8,14 +8,14 @@ run on old and new systems.
 
 - Makes RAR 5.0 and RAR 4.x archives that unrar, 7-Zip and bsdtar can
   open.
-- Lists, tests and extracts RAR 1.5 to 5.0 archives that use stored (not
-  compressed) files.
+- Lists, tests and extracts RAR 1.5 to 5.0 archives with stored files.
+- Extracts compressed RAR 5.0 archives, also solid archives.
 - Checks each file with CRC32 or BLAKE2sp.
 
 ## What it does not do yet
 
-- It does not compress files, and it cannot extract compressed files
-  yet. Decompression is in progress. See
+- It does not compress files. It cannot extract compressed RAR 1.5 to
+  4.x files yet; that work is in progress. See
   [docs/clean-room.md](docs/clean-room.md).
 - It does not read encrypted archives, multivolume archives or archives
   from RAR 1.3 and earlier.

@@ -52,6 +52,28 @@ Sources:
 | unrar changes names to the current locale; the test uses `LC_ALL=C.UTF-8` | `tests/roundtrip.sh` | O: unrar |
 | Unix attributes are the `st_mode` value; unrar shows them as `-rw-r--r--` | `cli/platform.c` | O: `unrar lt` on a rarkit archive |
 
+## RAR 5.0 compression (source A)
+
+These facts come from the AI assistant's own knowledge (source **A**),
+which is not clean-room. Each was checked by decoding the archives in
+`tests/corpus`: the CRC32 or BLAKE2sp of each file must match.
+
+| Fact | Code |
+|------|------|
+| Data is a list of blocks. Block header: flags byte, check byte, block size (1 to 3 bytes, little-endian) | `src/codec_rar5.c`, `read_block_header` |
+| Flags: bits 0-2 = used bits in the last byte - 1; bits 3-4 = size bytes - 1; 0x40 last block; 0x80 tables follow | `read_block_header` |
+| Check byte = 0x5A XOR flags XOR each size byte | `read_block_header` |
+| Bits are read from the high bit of each byte | `bi_peek16` |
+| Tables: 20 four-bit lengths (15 then 0 means 15; 15 then n means n + 2 zeros); then the length code gives 306 + 64 + 16 + 44 lengths (80 distance slots for algorithm version 1); symbols 16/17 repeat the last length 3 + 3 bits / 11 + 7 bits times; 18/19 give zeros the same way | `read_tables` |
+| Canonical Huffman codes, by length then symbol value, at most 15 bits | `huff_build` |
+| Main symbols: 0-255 literal, 256 filter, 257 repeat last match, 258-261 last distances 0-3 with a new length, 262+ match length slots | `rar5_unpack` |
+| Length slot: below 8 gives slot + 2; else bits = slot / 4 - 1, length = 2 + ((4 + slot mod 4) << bits) + extra bits | `slot_to_length` |
+| Distance slot: below 4 gives slot + 1; else bits = slot / 2 - 1, distance = 1 + ((2 + slot mod 2) << bits) + extra; with 4 or more bits, the low 4 bits come from the low distance table | `read_distance` |
+| Match length + 1 for distance > 0x100, + 1 more for > 0x2000, + 1 more for > 0x40000 | `rar5_unpack` |
+| Filter: start and length, each as 2 bits (byte count - 1) and the bytes; 3-bit type (0 delta, 1 E8, 2 E8E9, 3 ARM); delta has 5 bits of channels - 1; ranges over 4 MB have no effect | `read_filter` |
+| Delta, E8/E8E9 (file size constant 0x1000000) and ARM (BL, 0xEB) filter rules | `apply_filter` |
+| Dictionary size = 128 KB << bits 10-14 of the compression information; version 1 adds (size / 32) * bits 15-19; bit 20 means version 0 data. Source: T, not A | `dict_size`, `state_for_entry` |
+
 ## RAR 1.5 to 4.x
 
 | Fact | Code | Source |

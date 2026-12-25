@@ -16,6 +16,7 @@ add_library(rarkit
   src/bytes.c
   src/checksum.c
   src/codec.c
+  src/codec_rar5.c
   src/rar4.c
   src/rar5.c
   src/reader.c
@@ -39,6 +40,10 @@ if(BUILD_TESTING)
     add_test(NAME roundtrip
       COMMAND ${SH_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/tests/roundtrip.sh
               $<TARGET_FILE:rarkit-cli> ${CMAKE_CURRENT_BINARY_DIR}/roundtrip)
+
+    add_test(NAME corpus
+      COMMAND ${SH_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/tests/corpus.sh
+              $<TARGET_FILE:rarkit-cli>)
 
     add_executable(make_unsafe tests/make_unsafe.c)
     target_link_libraries(make_unsafe PRIVATE rarkit)

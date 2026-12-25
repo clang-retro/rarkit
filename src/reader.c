@@ -112,15 +112,57 @@ rk_status rk_reader_open(rk_reader *r, FILE *fp)
     return st;
 }
 
+/* Return 1 if a codec must see this entry to unpack later entries. */
+static int needs_unpack_for_state(const rk_reader *r, const rk_entry *e)
+{
+    return r->solid && !e->is_dir && e->method != 0 &&
+           !e->encrypted && !e->split;
+}
+
 rk_status rk_reader_next(rk_reader *r, rk_entry *e)
 {
     rk_status st;
     if (r->done)
         return RK_EOF;
+
+    /* A skipped solid entry must still go through the codec. */
+    if (r->skipped) {
+        rk_entry *prev = r->skipped;
+        r->skipped = NULL;
+        st = rk_reader_unpack(r, prev, NULL, NULL);
+        free(prev);
+        if (st != RK_OK && st != RK_E_CRC)
+            return st;
+    }
+
     st = r->ops->read_entry(r, e);
-    if (st != RK_OK)
+    if (st != RK_OK) {
         r->done = 1;
-    return st;
+        return st;
+    }
+    if (needs_unpack_for_state(r, e)) {
+        r->skipped = (rk_entry *)malloc(sizeof *e);
+        if (!r->skipped)
+            return RK_E_NOMEM;
+        memcpy(r->skipped, e, sizeof *e);
+    }
+    return RK_OK;
+}
+
+/* Free the codec state of a reader. */
+static void reset_codec_state(rk_reader *r)
+{
+    if (r->state_codec && r->state_codec->free_state)
+        r->state_codec->free_state(r->codec_state);
+    r->state_codec = NULL;
+    r->codec_state = NULL;
+}
+
+void rk_reader_close(rk_reader *r)
+{
+    reset_codec_state(r);
+    free(r->skipped);
+    r->skipped = NULL;
 }
 
 /* State for reading one data area and checking the unpacked bytes. */
@@ -165,14 +207,24 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
 {
     unpack_ctx *u;
     const rk_codec *codec;
-    uint64_t unpacked;
     rk_status st;
 
+    /* This entry is now unpacked; rk_reader_next need not do it. */
+    if (r->skipped && r->skipped->data_offset == e->data_offset) {
+        free(r->skipped);
+        r->skipped = NULL;
+    }
     if (e->encrypted || e->split)
         return RK_E_UNSUPPORTED;
     codec = rk_codec_find(e);
     if (!codec)
         return RK_E_UNSUPPORTED;
+
+    /* Keep the codec state only for one codec at a time. */
+    if (r->state_codec != codec) {
+        reset_codec_state(r);
+        r->state_codec = codec;
+    }
     if (rk_fseek(r->fp, e->data_offset, SEEK_SET))
         return RK_E_IO;
 
@@ -187,10 +239,17 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
     if (u->use_blake2)
         rk_blake2sp_init(&u->b2);
 
-    unpacked = e->size_unknown && e->method == 0 ? e->packed_size
-                                                 : e->unpacked_size;
-    st = codec->unpack(unpack_read, u, e->packed_size, unpacked,
-                       unpack_sink, u);
+    {
+        rk_unpack_args a;
+        a.entry = e;
+        a.in = unpack_read;
+        a.in_ctx = u;
+        a.out = unpack_sink;
+        a.out_ctx = u;
+        a.state = &r->codec_state;
+        a.solid_archive = r->solid;
+        st = codec->unpack(&a);
+    }
 
     /* Compare the checksums of the unpacked bytes. */
     if (st == RK_OK && e->has_crc && u->crc != e->data_crc)

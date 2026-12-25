@@ -241,6 +241,7 @@ static rk_status parse_file_header(block *b, rk_entry *e)
     e->host_raw = (unsigned)host;
     e->host_os = host == RK5_HOST_UNIX ? RK_HOST_UNIX : RK_HOST_WINDOWS;
     e->method = RK_COMP_METHOD(comp_info);
+    e->solid = RK_COMP_SOLID(comp_info) != 0;
     e->version = RK_COMP_VERSION(comp_info);
     e->priv = comp_info;
     if (e->method == 0)
