@@ -1,0 +1,413 @@
+/*
+ * rarkit - RAR 1.5 to 4.x header blocks.
+ *
+ * Layout facts come from "RAR version 4.20 - Technical information"
+ * (technote.txt in the RAR 4.20 package). See docs/format-sources.md.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#include "rarkit/rar4.h"
+#include "rarkit/checksum.h"
+
+#include "bytes.h"
+#include "fileio.h"
+#include "format.h"
+
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static const unsigned char sig4[7] = { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00 };
+
+/* IBM code page 437, bytes 0x80 to 0xFF, as Unicode code points. */
+static const uint16_t cp437_high[128] = {
+    0x00C7, 0x00FC, 0x00E9, 0x00E2, 0x00E4, 0x00E0, 0x00E5, 0x00E7,
+    0x00EA, 0x00EB, 0x00E8, 0x00EF, 0x00EE, 0x00EC, 0x00C4, 0x00C5,
+    0x00C9, 0x00E6, 0x00C6, 0x00F4, 0x00F6, 0x00F2, 0x00FB, 0x00F9,
+    0x00FF, 0x00D6, 0x00DC, 0x00A2, 0x00A3, 0x00A5, 0x20A7, 0x0192,
+    0x00E1, 0x00ED, 0x00F3, 0x00FA, 0x00F1, 0x00D1, 0x00AA, 0x00BA,
+    0x00BF, 0x2310, 0x00AC, 0x00BD, 0x00BC, 0x00A1, 0x00AB, 0x00BB,
+    0x2591, 0x2592, 0x2593, 0x2502, 0x2524, 0x2561, 0x2562, 0x2556,
+    0x2555, 0x2563, 0x2551, 0x2557, 0x255D, 0x255C, 0x255B, 0x2510,
+    0x2514, 0x2534, 0x252C, 0x251C, 0x2500, 0x253C, 0x255E, 0x255F,
+    0x255A, 0x2554, 0x2569, 0x2566, 0x2560, 0x2550, 0x256C, 0x2567,
+    0x2568, 0x2564, 0x2565, 0x2559, 0x2558, 0x2552, 0x2553, 0x256B,
+    0x256A, 0x2518, 0x250C, 0x2588, 0x2584, 0x258C, 0x2590, 0x2580,
+    0x03B1, 0x00DF, 0x0393, 0x03C0, 0x03A3, 0x03C3, 0x00B5, 0x03C4,
+    0x03A6, 0x0398, 0x03A9, 0x03B4, 0x221E, 0x03C6, 0x03B5, 0x2229,
+    0x2261, 0x00B1, 0x2265, 0x2264, 0x2320, 0x2321, 0x00F7, 0x2248,
+    0x00B0, 0x2219, 0x00B7, 0x221A, 0x207F, 0x00B2, 0x25A0, 0x00A0
+};
+
+/* Read a little-endian 16-bit value. */
+static unsigned get16(const uint8_t *p)
+{
+    return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+
+/* Read a little-endian 32-bit value. */
+static uint32_t get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Write a little-endian 16-bit value. */
+static void put16(uint8_t *p, unsigned v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+}
+
+/* Return the low 16 bits of the CRC32 of a header part (technote, note 2). */
+static unsigned head_crc(const uint8_t *p, size_t len)
+{
+    return (unsigned)(rk_crc32(0, p, len) & 0xFFFF);
+}
+
+/* ---------------------------------------------------------- DOS time */
+
+/*
+ * Convert an MS-DOS date and time (local time) to Unix seconds.
+ * The format is the FAT directory entry format: bits 25-31 year since
+ * 1980, 21-24 month, 16-20 day, 11-15 hour, 5-10 minute, 0-4 second / 2.
+ */
+static int64_t dos_to_unix(uint32_t dos)
+{
+    struct tm tm;
+    memset(&tm, 0, sizeof tm);
+    tm.tm_year = (int)((dos >> 25) & 0x7F) + 80;
+    tm.tm_mon = (int)((dos >> 21) & 0x0F) - 1;
+    tm.tm_mday = (int)((dos >> 16) & 0x1F);
+    tm.tm_hour = (int)((dos >> 11) & 0x1F);
+    tm.tm_min = (int)((dos >> 5) & 0x3F);
+    tm.tm_sec = (int)(dos & 0x1F) * 2;
+    tm.tm_isdst = -1;
+    return (int64_t)mktime(&tm);
+}
+
+/* Convert Unix seconds to an MS-DOS date and time (local time). */
+static uint32_t unix_to_dos(int64_t t)
+{
+    time_t tt = (time_t)t;
+    struct tm *tm = localtime(&tt);
+    if (!tm || tm->tm_year < 80)
+        return (1u << 21) | (1u << 16);  /* 1980-01-01 00:00:00 */
+    return ((uint32_t)(tm->tm_year - 80) << 25) |
+           ((uint32_t)(tm->tm_mon + 1) << 21) |
+           ((uint32_t)tm->tm_mday << 16) |
+           ((uint32_t)tm->tm_hour << 11) |
+           ((uint32_t)tm->tm_min << 5) |
+           ((uint32_t)tm->tm_sec / 2);
+}
+
+/* ------------------------------------------------------------- names */
+
+/*
+ * Write one Unicode code point as UTF-8.
+ * Returns the number of bytes written (1 to 3).
+ */
+static size_t utf8_put(char *out, unsigned cp)
+{
+    if (cp < 0x80) {
+        out[0] = (char)cp;
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = (char)(0xC0 | (cp >> 6));
+        out[1] = (char)(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    out[0] = (char)(0xE0 | (cp >> 12));
+    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    out[2] = (char)(0x80 | (cp & 0x3F));
+    return 3;
+}
+
+/*
+ * Decode a FILE_NAME field to a UTF-8 name with '/' separators.
+ *   p, len  - the field.
+ *   flags   - the file header flags.
+ *   host    - the HOST_OS value.
+ *   out     - receives the name.
+ * Returns 0, or -1 if the name is too long.
+ *
+ * With RK4_LHD_UNICODE and no zero byte, the name is UTF-8 (technote).
+ * Otherwise the name is the bytes before the first zero byte. The
+ * technote does not give their character set; rarkit reads them as code
+ * page 437, the usual MS-DOS character set. The encoded Unicode name
+ * after the zero byte is not described in the technote and is not used.
+ *
+ * The separator is '\' for each host, also Unix (seen in archives from
+ * the wild, see docs/format-sources.md).
+ */
+static int decode_name(const uint8_t *p, size_t len, unsigned flags,
+                       char out[RK_NAME_MAX])
+{
+    const uint8_t *zero = (const uint8_t *)memchr(p, 0, len);
+    int utf8 = (flags & RK4_LHD_UNICODE) && !zero;
+    size_t i, n = 0;
+
+    if (zero)
+        len = (size_t)(zero - p);
+    for (i = 0; i < len; i++) {
+        unsigned c = p[i];
+        if (n + 4 >= RK_NAME_MAX)
+            return -1;
+        if (c == '\\')
+            out[n++] = '/';
+        else if (c < 0x80 || utf8)
+            out[n++] = (char)c;
+        else
+            n += utf8_put(out + n, cp437_high[c - 0x80]);
+    }
+    out[n] = 0;
+    return 0;
+}
+
+/* ============================================================= reading */
+
+/* Read the marker block's next block: the archive header. */
+static rk_status rar4_read_main(rk_reader *r)
+{
+    uint8_t h[RK4_MAIN_SIZE];
+    unsigned flags, size;
+
+    if (rk_fseek(r->fp, r->next_block, SEEK_SET) ||
+        fread(h, 1, sizeof h, r->fp) != sizeof h)
+        return RK_E_FORMAT;
+    flags = get16(h + 3);
+    size = get16(h + 5);
+    if (h[2] != RK4_HEAD_MAIN || size < RK4_MAIN_SIZE)
+        return RK_E_FORMAT;
+    /* HEAD_CRC covers HEAD_TYPE to RESERVED2. */
+    if (get16(h) != head_crc(h + 2, RK4_MAIN_SIZE - 2))
+        return RK_E_CRC;
+    if (flags & RK4_MHD_PASSWORD)
+        return RK_E_UNSUPPORTED;
+
+    r->archive_flags = flags;
+    r->solid = (flags & RK4_MHD_SOLID) != 0;
+    r->volume = (flags & RK4_MHD_VOLUME) != 0;
+    /* A larger header holds an old style comment; it is skipped. */
+    r->next_block += size;
+    return RK_OK;
+}
+
+/*
+ * Decode a file header in memory.
+ *   r, pos - the reader and the header position.
+ *   h, size - the header bytes (HEAD_SIZE bytes).
+ *   e      - receives the entry.
+ */
+static rk_status parse_file_header(rk_reader *r, long long pos,
+                                   const uint8_t *h, unsigned size,
+                                   rk_entry *e)
+{
+    unsigned flags = get16(h + 3);
+    unsigned name_size = get16(h + 26);
+    unsigned name_pos = RK4_FILE_SIZE;
+    uint64_t pack = get32(h + 7), unp = get32(h + 11);
+    unsigned crc = get16(h);
+
+    if (flags & RK4_LHD_LARGE) {
+        if (size < RK4_FILE_SIZE + 8)
+            return RK_E_FORMAT;
+        pack |= (uint64_t)get32(h + 32) << 32;
+        unp |= (uint64_t)get32(h + 36) << 32;
+        name_pos += 8;
+    }
+    if ((unsigned long)name_pos + name_size > size)
+        return RK_E_FORMAT;
+
+    /*
+     * The technote says the CRC covers "fields from HEAD_TYPE to FILEATTR
+     * and file name". rarkit writes the CRC of the whole header and
+     * accepts either reading of that text.
+     */
+    if (crc != head_crc(h + 2, size - 2)) {
+        uint32_t c = rk_crc32(0, h + 2, RK4_FILE_SIZE - 2);
+        c = rk_crc32(c, h + name_pos, name_size);
+        if (crc != (c & 0xFFFF))
+            return RK_E_CRC;
+    }
+
+    memset(e, 0, sizeof *e);
+    e->format = RK_FORMAT_RAR4;
+    if (decode_name(h + name_pos, name_size, flags, e->name))
+        return RK_E_FORMAT;
+    e->packed_size = pack;
+    e->unpacked_size = unp;
+    e->host_raw = h[15];
+    e->host_os = h[15] == RK4_HOST_UNIX ? RK_HOST_UNIX : RK_HOST_WINDOWS;
+    e->has_crc = 1;
+    e->data_crc = get32(h + 16);
+    e->has_mtime = 1;
+    e->mtime = dos_to_unix(get32(h + 20));
+    e->version = h[24];
+    e->priv = h[25];
+    e->method = h[25] >= RK4_METHOD_STORE ? h[25] - RK4_METHOD_STORE : 0xFF;
+    e->attributes = get32(h + 28);
+    e->is_dir = (flags & RK4_LHD_WINDOWMASK) == RK4_LHD_DIRECTORY;
+    e->encrypted = (flags & RK4_LHD_PASSWORD) != 0;
+    e->split = (flags & (RK4_LHD_SPLIT_BEFORE | RK4_LHD_SPLIT_AFTER)) != 0;
+    if (e->method == 0)
+        strcpy(e->method_text, "store");
+    else
+        sprintf(e->method_text, "m%u v%u", e->method, e->version);
+
+    e->data_offset = pos + size;
+    r->next_block = e->data_offset + (long long)pack;
+    return RK_OK;
+}
+
+/* Read blocks until the next file header. */
+static rk_status rar4_read_entry(rk_reader *r, rk_entry *e)
+{
+    for (;;) {
+        uint8_t base[RK4_BASE_SIZE + 4];
+        long long pos = r->next_block;
+        unsigned type, flags, size;
+        size_t got;
+
+        if (rk_fseek(r->fp, pos, SEEK_SET))
+            return RK_E_IO;
+        got = fread(base, 1, sizeof base, r->fp);
+        if (got == 0)
+            return RK_EOF;   /* archives without an end block */
+        if (got < RK4_BASE_SIZE)
+            return RK_E_FORMAT;
+        type = base[2];
+        flags = get16(base + 3);
+        size = get16(base + 5);
+        if (size < RK4_BASE_SIZE)
+            return RK_E_FORMAT;
+        if (type == RK4_HEAD_ENDARC)
+            return RK_EOF;   /* data after this block is not archive data */
+
+        if (type == RK4_HEAD_FILE) {
+            uint8_t *h;
+            rk_status st;
+            if (size < RK4_FILE_SIZE)
+                return RK_E_FORMAT;
+            h = (uint8_t *)malloc(size);
+            if (!h)
+                return RK_E_NOMEM;
+            if (rk_fseek(r->fp, pos, SEEK_SET) ||
+                fread(h, 1, size, r->fp) != size)
+                st = RK_E_FORMAT;
+            else
+                st = parse_file_header(r, pos, h, size, e);
+            free(h);
+            return st;
+        }
+
+        /* Other blocks: skip HEAD_SIZE, and ADD_SIZE if present. */
+        r->next_block = pos + size;
+        if (flags & RK4_HFL_LONG_BLOCK) {
+            if (got < RK4_BASE_SIZE + 4 || size < RK4_BASE_SIZE + 4)
+                return RK_E_FORMAT;
+            r->next_block += get32(base + 7);
+        }
+    }
+}
+
+/* ============================================================= writing */
+
+/* Write the marker block and the archive header. */
+static rk_status rar4_write_main(rk_writer *w)
+{
+    uint8_t h[RK4_MAIN_SIZE];
+    rk_status st;
+
+    if (w->hash != RK_HASH_CRC32)
+        return RK_E_ARG;   /* RAR 4.x stores only CRC32 */
+    st = rk_write_all(w->fp, sig4, sizeof sig4);
+    if (st != RK_OK)
+        return st;
+    memset(h, 0, sizeof h);
+    h[2] = RK4_HEAD_MAIN;
+    put16(h + 3, 0);                 /* flags */
+    put16(h + 5, RK4_MAIN_SIZE);     /* RESERVED1 and RESERVED2 are 0 */
+    put16(h, head_crc(h + 2, RK4_MAIN_SIZE - 2));
+    return rk_write_all(w->fp, h, sizeof h);
+}
+
+/* Return 1 if a name has only 7-bit characters. */
+static int is_ascii(const char *s)
+{
+    for (; *s; s++)
+        if ((unsigned char)*s >= 0x80)
+            return 0;
+    return 1;
+}
+
+/* Write one file header. */
+static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
+{
+    size_t name_len = strlen(e->name), i;
+    int large = e->unpacked_size > 0xFFFFFFFFu;
+    size_t name_pos = RK4_FILE_SIZE + (large ? 8 : 0);
+    size_t size = name_pos + name_len;
+    unsigned flags = RK4_HFL_LONG_BLOCK;
+    uint8_t *h;
+    rk_status st;
+#ifdef _WIN32
+    const unsigned host = RK4_HOST_WIN32;
+#else
+    const unsigned host = RK4_HOST_UNIX;
+#endif
+
+    if (size > 0xFFFF)
+        return RK_E_ARG;   /* HEAD_SIZE is 16 bits */
+    if (e->is_dir)
+        flags |= RK4_LHD_DIRECTORY;
+    if (large)
+        flags |= RK4_LHD_LARGE;
+    if (!is_ascii(e->name))
+        flags |= RK4_LHD_UNICODE;   /* UTF-8 name without a zero byte */
+
+    h = (uint8_t *)calloc(1, size);
+    if (!h)
+        return RK_E_NOMEM;
+    h[2] = RK4_HEAD_FILE;
+    put16(h + 3, flags);
+    put16(h + 5, (unsigned)size);
+    rk_store_le32(h + 7, (uint32_t)e->packed_size);
+    rk_store_le32(h + 11, (uint32_t)e->unpacked_size);
+    h[15] = (uint8_t)host;
+    rk_store_le32(h + 16, e->data_crc);
+    rk_store_le32(h + 20, unix_to_dos(e->has_mtime ? e->mtime : 0));
+    h[24] = RK4_UNP_VER_WRITE;
+    h[25] = RK4_METHOD_STORE;
+    put16(h + 26, (unsigned)name_len);
+    rk_store_le32(h + 28, (uint32_t)e->attributes);
+    if (large) {
+        rk_store_le32(h + 32, (uint32_t)(e->packed_size >> 32));
+        rk_store_le32(h + 36, (uint32_t)(e->unpacked_size >> 32));
+    }
+    for (i = 0; i < name_len; i++)
+        h[name_pos + i] = (uint8_t)(e->name[i] == '/' ? '\\' : e->name[i]);
+
+    put16(h, head_crc(h + 2, size - 2));
+    st = rk_write_all(w->fp, h, size);
+    free(h);
+    return st;
+}
+
+/* Write the end of archive block (see RK4_HEAD_ENDARC). */
+static rk_status rar4_write_end(rk_writer *w)
+{
+    uint8_t h[RK4_BASE_SIZE];
+    h[2] = RK4_HEAD_ENDARC;
+    put16(h + 3, RK4_HFL_SKIP_IF_UNKNOWN);
+    put16(h + 5, RK4_BASE_SIZE);
+    put16(h, head_crc(h + 2, RK4_BASE_SIZE - 2));
+    return rk_write_all(w->fp, h, sizeof h);
+}
+
+const rk_format_ops rk_rar4_ops = {
+    RK_FORMAT_RAR4, "RAR 4.x", sig4, sizeof sig4,
+    rar4_read_main, rar4_read_entry,
+    rar4_write_main, rar4_write_entry, rar4_write_end
+};

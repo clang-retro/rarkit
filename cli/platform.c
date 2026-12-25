@@ -5,7 +5,7 @@
  */
 #include "platform.h"
 
-#include "rarkit/rar5.h"
+#include "rarkit/rarkit.h"
 
 #include <stdlib.h>
 #include <string.h>

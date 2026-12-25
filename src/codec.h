@@ -3,7 +3,7 @@
  *
  * A codec turns the data area of an entry into unpacked bytes, and the
  * reverse. The archive code does not know how a codec works: it finds a
- * codec by the method number in the compression information field.
+ * codec by the format, the method and the algorithm version of an entry.
  * New codecs are added to the table in codec.c.
  *
  * SPDX-License-Identifier: MIT
@@ -11,7 +11,7 @@
 #ifndef RARKIT_CODEC_H
 #define RARKIT_CODEC_H
 
-#include "rarkit/rar5.h"
+#include "rarkit/rarkit.h"
 
 /* Gives packed bytes from the archive. Returns bytes read, 0 at end, -1 on error. */
 typedef long (*rk_read_fn)(void *ctx, void *buf, size_t len);
@@ -21,8 +21,9 @@ typedef int (*rk_write_fn)(void *ctx, const void *data, size_t len);
 
 typedef struct rk_codec {
     const char *name;
-    unsigned    version;   /* compression algorithm version (low 6 bits) */
-    unsigned    method;    /* compression method (bits 7..9) */
+    rk_format   format;
+    unsigned    method;    /* rk_entry.method */
+    unsigned    version;   /* rk_entry.version */
 
     /*
      * Unpack one data area.
@@ -43,10 +44,10 @@ typedef struct rk_codec {
 } rk_codec;
 
 /*
- * Find the codec for a compression information field.
- * Returns NULL if no codec handles this version and method.
+ * Find the codec for an entry.
+ * Returns NULL if no codec handles its format, method and version.
  */
-const rk_codec *rk_codec_find(uint64_t comp_info);
+const rk_codec *rk_codec_find(const rk_entry *e);
 
 /* The store codec (method 0). */
 extern const rk_codec rk_codec_store;

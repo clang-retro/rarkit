@@ -3,7 +3,8 @@
 #
 # Usage: roundtrip.sh path/to/rarkit work-dir
 #
-# Makes a test tree, archives it with rarkit, then extracts it with
+# Makes a test tree, archives it with rarkit (RAR 5.0 with CRC32, RAR 5.0
+# with BLAKE2sp, and RAR 4.x), then extracts it with
 # rarkit and with each outside reader that is installed (bsdtar, 7z,
 # unrar). Each extracted tree must be equal to the source tree.
 #
@@ -48,9 +49,10 @@ check() {
     fi
 }
 
-for mode in crc blake2; do
+for mode in crc blake2 rar4; do
     flag=""
     [ "$mode" = blake2 ] && flag="-b"
+    [ "$mode" = rar4 ] && flag="-4"
     arc="$WORK/test-$mode.rar"
 
     (cd src && "$RARKIT" a $flag "$arc" .) >/dev/null
@@ -64,7 +66,7 @@ for mode in crc blake2; do
     # Outside readers, if present.
     if command -v bsdtar >/dev/null 2>&1; then
         rm -rf "bsdtar-$mode"; mkdir "bsdtar-$mode"
-        rc=0; bsdtar -xf "$arc" -C "bsdtar-$mode" || rc=$?
+        rc=0; LC_ALL=C.UTF-8 bsdtar -xf "$arc" -C "bsdtar-$mode" || rc=$?
         [ $rc -eq 0 ] && { same_tree src "bsdtar-$mode" || rc=1; }
         check "$mode: bsdtar extract" $rc
     fi

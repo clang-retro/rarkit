@@ -1,14 +1,14 @@
 /*
- * rarkit command - create, list, test and extract RAR 5.0 archives.
+ * rarkit command - create, list, test and extract RAR archives.
  *
- *   rarkit a [-b] archive.rar path...   add files (stored)
+ *   rarkit a [-4] [-b] archive.rar path...   add files (stored)
  *   rarkit l archive.rar                list entries
  *   rarkit t archive.rar                test checksums
  *   rarkit x [-y] archive.rar [dir]     extract
  *
  * SPDX-License-Identifier: MIT
  */
-#include "rarkit/rar5.h"
+#include "rarkit/rarkit.h"
 
 #include "platform.h"
 
@@ -29,15 +29,16 @@ enum { EXIT_OK = 0, EXIT_WARN = 1, EXIT_FATAL = 2, EXIT_CRC = 3, EXIT_USAGE = 7 
 /* Show the command summary and return the usage exit code. */
 static int usage(void)
 {
-    fputs("rarkit - archiver for the RAR 5.0 format (stored files)\n"
+    fputs("rarkit - archiver for the RAR 1.5 to 5.0 formats (stored files)\n"
           "\n"
           "usage:\n"
-          "  rarkit a [-b] archive.rar path...  create an archive\n"
+          "  rarkit a [-4] [-b] archive.rar path...  create an archive\n"
           "  rarkit l archive.rar               list the contents\n"
           "  rarkit t archive.rar               test the checksums\n"
           "  rarkit x [-y] archive.rar [dir]    extract the files\n"
           "\n"
-          "  -b  store BLAKE2sp checksums, not CRC32\n"
+          "  -4  write the RAR 1.5 to 4.x format, not RAR 5.0\n"
+          "  -b  store BLAKE2sp checksums, not CRC32 (RAR 5.0 only)\n"
           "  -y  replace files that exist\n", stderr);
     return EXIT_USAGE;
 }
@@ -153,9 +154,15 @@ static int add_path(add_ctx *a, const char *path)
             return 0;
         }
     } else {
-        e.file_flags = RK_FFL_UTIME | (fi.is_dir ? RK_FFL_DIR : 0);
+        e.is_dir = fi.is_dir;
+        e.has_mtime = 1;
         e.mtime = fi.mtime;
         e.attributes = fi.attributes;
+#ifdef _WIN32
+        e.host_os = RK_HOST_WINDOWS;
+#else
+        e.host_os = RK_HOST_UNIX;
+#endif
         e.unpacked_size = fi.size;
 
         if (fi.is_dir) {
@@ -199,13 +206,22 @@ static int cmd_add(int argc, char **argv)
 {
     add_ctx a;
     rk_hash hash = RK_HASH_CRC32;
+    rk_format format = RK_FORMAT_RAR5;
     FILE *fp;
     int i = 0;
     rk_status st;
 
-    if (i < argc && strcmp(argv[i], "-b") == 0) {
-        hash = RK_HASH_BLAKE2;
-        i++;
+    for (; i < argc && argv[i][0] == '-'; i++) {
+        if (strcmp(argv[i], "-b") == 0)
+            hash = RK_HASH_BLAKE2;
+        else if (strcmp(argv[i], "-4") == 0)
+            format = RK_FORMAT_RAR4;
+        else
+            return usage();
+    }
+    if (format == RK_FORMAT_RAR4 && hash == RK_HASH_BLAKE2) {
+        fputs("rarkit: -b needs the RAR 5.0 format\n", stderr);
+        return EXIT_USAGE;
     }
     if (argc - i < 2)
         return usage();
@@ -217,7 +233,7 @@ static int cmd_add(int argc, char **argv)
         fprintf(stderr, "rarkit: cannot create %s\n", a.archive);
         return EXIT_FATAL;
     }
-    st = rk_writer_open(&a.w, fp, hash);
+    st = rk_writer_open(&a.w, fp, format, hash);
     for (; st == RK_OK && i < argc; i++)
         if (add_path(&a, argv[i]))
             st = a.fatal;
@@ -260,14 +276,14 @@ static int for_each_entry(const char *path, entry_fn fn, void *ctx)
     }
     st = rk_reader_open(&r, fp);
     if (st == RK_E_UNSUPPORTED) {
-        fprintf(stderr, "rarkit: %s: RAR 4.x and encrypted-header archives "
+        fprintf(stderr, "rarkit: %s: archives with encrypted headers "
                 "are not supported\n", path);
         fclose(fp);
         return EXIT_FATAL;
     }
     while (st == RK_OK) {
         st = rk_reader_next(&r, &e);
-        if (st == RK_OK && e.head_type == RK_HEAD_FILE) {
+        if (st == RK_OK) {
             int rc = fn(ctx, &r, &e);
             if (rc > worst)
                 worst = rc;
@@ -281,12 +297,6 @@ static int for_each_entry(const char *path, entry_fn fn, void *ctx)
     return worst;
 }
 
-/* Return a short text for the compression method of an entry. */
-static const char *method_name(const rk_entry *e)
-{
-    static const char *names[] = { "store", "m1", "m2", "m3", "m4", "m5", "m6", "m7" };
-    return names[RK_COMP_METHOD(e->comp_info)];
-}
 
 /* Print one line of the "l" command. */
 static int list_entry(void *ctx, rk_reader *r, rk_entry *e)
@@ -296,12 +306,12 @@ static int list_entry(void *ctx, rk_reader *r, rk_entry *e)
     char date[32] = "";
     (void)r;
     (void)ctx;
-    if ((e->file_flags & RK_FFL_UTIME) && tm)
+    if (e->has_mtime && tm)
         strftime(date, sizeof date, "%Y-%m-%d %H:%M", tm);
-    printf("%12llu %12llu %-5s %-16s %s%s\n",
+    printf("%12llu %12llu %-7s %-16s %s%s\n",
            (unsigned long long)e->unpacked_size,
-           (unsigned long long)e->packed_size, method_name(e), date, e->name,
-           (e->file_flags & RK_FFL_DIR) ? "/" : "");
+           (unsigned long long)e->packed_size, e->method_text, date, e->name,
+           e->is_dir ? "/" : "");
     return EXIT_OK;
 }
 
@@ -310,7 +320,7 @@ static int cmd_list(int argc, char **argv)
 {
     if (argc != 1)
         return usage();
-    printf("%12s %12s %-5s %-16s %s\n", "Size", "Packed", "Meth", "Modified (UTC)", "Name");
+    printf("%12s %12s %-7s %-16s %s\n", "Size", "Packed", "Method", "Modified (UTC)", "Name");
     return for_each_entry(argv[0], list_entry, NULL);
 }
 
@@ -326,7 +336,7 @@ static int report(const rk_entry *e, rk_status st)
     }
     if (st == RK_E_UNSUPPORTED) {
         printf("SKIP    %s (%s, method %s)\n", e->name,
-               e->encrypted ? "encrypted" : "not supported", method_name(e));
+               e->encrypted ? "encrypted" : "not supported", e->method_text);
         return EXIT_WARN;
     }
     printf("ERROR   %s: %s\n", e->name, rk_strerror(st));
@@ -337,7 +347,7 @@ static int report(const rk_entry *e, rk_status st)
 static int test_entry(void *ctx, rk_reader *r, rk_entry *e)
 {
     (void)ctx;
-    if (e->file_flags & RK_FFL_DIR)
+    if (e->is_dir)
         return EXIT_OK;
     return report(e, rk_reader_unpack(r, e, NULL, NULL));
 }
@@ -432,9 +442,8 @@ static int file_sink(void *ctx, const void *data, size_t len)
 static int extract_entry(void *ctx, rk_reader *r, rk_entry *e)
 {
     extract_ctx *x = (extract_ctx *)ctx;
-    int is_dir = (e->file_flags & RK_FFL_DIR) != 0;
-    uint32_t mtime = e->has_htime ? (uint32_t)(e->mtime_ns / 1000000000LL)
-                                  : e->mtime;
+    int is_dir = e->is_dir;
+    uint32_t mtime = e->has_mtime ? (uint32_t)e->mtime : (uint32_t)time(NULL);
     char *path;
     rk_status st;
     FILE *fp;

@@ -16,6 +16,8 @@ add_library(rarkit
   src/bytes.c
   src/checksum.c
   src/codec.c
+  src/rar4.c
+  src/rar5.c
   src/reader.c
   src/writer.c)
 target_include_directories(rarkit PUBLIC include)
