@@ -62,5 +62,6 @@ const rk_codec *rk_codec_find(const rk_entry *e);
 /* The codecs. */
 extern const rk_codec rk_codec_store;
 extern const rk_codec rk_codec_rar5;
+extern const rk_codec rk_codec_rar3;
 
 #endif

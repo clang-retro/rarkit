@@ -47,8 +47,15 @@ rarkit does not extract links. It shows `SKIP` for each link.
 ## Limits
 
 - rarkit stores files without compression when it makes an archive.
-- rarkit extracts compressed RAR 5.0 files. A compressed RAR 1.5 to 4.x
-  file shows `SKIP`.
+- rarkit extracts files that RAR 2.9 and later compressed (unpack
+  versions 29, 36 and 50). `l` shows the version, for example `m3 v29`.
+  A file that RAR 1.5 to 2.x compressed (`v15`, `v20`, `v26`) shows
+  `SKIP`.
+- RAR 3.x can attach a small program (a filter) to compressed data.
+  rarkit knows the six standard filters that RAR uses. A file with a
+  different filter shows `SKIP`.
+- PPM compression in RAR 3.x uses up to 256 MB of memory, as the
+  archive specifies.
 - In a solid archive, each file needs the files before it. rarkit
   decodes skipped files without output, so `x` and `t` are as slow as a
   full extract.
@@ -57,6 +64,8 @@ rarkit does not extract links. It shows `SKIP` for each link.
   archives and RAR 1.3 (and earlier) archives are not supported.
 - RAR 4.x stores times in MS-DOS format: local time, 2-second steps,
   1980 to 2107.
-- RAR 4.x names that are not UTF-8 are read as code page 437.
+- RAR 4.x names: rarkit uses the Unicode name if the archive has one.
+  Names from a Unix host that are valid UTF-8 are read as UTF-8. Other
+  names are read as code page 437.
 - The output archive must be a seekable file (not a pipe), because
   rarkit writes each file header again after it reads the file.

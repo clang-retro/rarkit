@@ -29,7 +29,7 @@ enum { EXIT_OK = 0, EXIT_WARN = 1, EXIT_FATAL = 2, EXIT_CRC = 3, EXIT_USAGE = 7 
 /* Show the command summary and return the usage exit code. */
 static int usage(void)
 {
-    fputs("rarkit - archiver for the RAR 1.5 to 5.0 formats (stored files)\n"
+    fputs("rarkit - archiver for the RAR 1.5 to 5.0 formats\n"
           "\n"
           "usage:\n"
           "  rarkit a [-4] [-b] archive.rar path...  create an archive\n"
