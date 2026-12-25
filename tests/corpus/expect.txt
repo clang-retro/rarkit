@@ -54,8 +54,8 @@ rarfile/ctime1.rar 0
 rarfile/ctime2.rar 0
 rarfile/ctime3.rar 0
 rarfile/ctime4.rar 0
-rarfile/rar15-comment-lock.rar 1
-rarfile/rar15-comment.rar 1
+rarfile/rar15-comment-lock.rar 0
+rarfile/rar15-comment.rar 0
 rarfile/rar202-comment-nopsw.rar 0
 rarfile/rar3-comment-hpsw.rar 2
 rarfile/rar3-comment-plain.rar 0

@@ -26,7 +26,10 @@
   `src/format.h`.
 - `codec.c`: the codec table and the store codec.
 - `codec_rar5.c`: RAR 5.0 decompression.
+- `codec_rar15.c`: RAR 1.5 decompression.
+- `codec_rar2.c`: RAR 2.0 decompression, with the audio predictor.
 - `codec_rar3.c`: RAR 2.9 decompression (RAR 3.x and 4.x archives).
+- `rar_lz.h`: the length tables that the RAR 2.0 and 2.9 decoders share.
 - `ppmd_h.c`: the PPMd variant H model and range decoder for
   `codec_rar3.c`.
 - `lzbits.h`: the bit input, Huffman decoder and LZ window that both LZ
@@ -79,6 +82,21 @@ The window is the dictionary size, but smaller for a small file in an
 archive that is not solid. A big file gets at least 8 MB, so that a
 4 MB filter range fits. Each buffer comes from `malloc`.
 
+### RAR 1.5 and 2.0 decoders
+
+`codec_rar15.c` has no stored tables. Fixed prefix codes give positions
+in adaptive lists of bytes and distances; each use moves an entry nearer
+to the front. A coded flags byte says if the next items are literals,
+short matches or long matches. Running averages select the code tables.
+
+`codec_rar2.c` reads Huffman tables for each block, as RAR 2.9 does. An
+audio block codes up to 4 channels: each symbol is the error of a linear
+predictor whose 5 weights adapt every 32 samples.
+
+Both decoders stop at the unpacked size of the file. RAR 2.0 can put a
+table change after the last symbol of a file in a solid archive; the
+decoder reads it before the next file.
+
 ### RAR 2.9 decoder
 
 `codec_rar3.c` reads a list of blocks. An LZ block starts with Huffman
@@ -124,6 +142,7 @@ fields have a fixed size. Thus the output must be seekable.
 | `units` | vint encoding, CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces. |
 | `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, empty directory), archives it as RAR 5.0 with CRC32, RAR 5.0 with BLAKE2sp and RAR 4.x, and extracts it with rarkit and with each installed outside reader (bsdtar, 7z, unrar). Each result must be equal to the source. A changed data byte must give exit code 3. |
 | `unsafe-names` | Names with `..`, a leading `/` or empty parts are not extracted. |
+| `wild` (not in CI) | `tests/wild/run.sh build/rarkit` downloads 12 archives from 1990s file archives (SAC, CD-ROM collections at textfiles.com), checks their SHA-256 and runs `rarkit t`. The archives are not in the repository because their licenses do not let us copy them. |
 | `corpus` | `rarkit t` on 71 archives from the libarchive and rarfile test data, made by RAR. Each gives its expected exit code. Some archives are damaged on purpose. |
 
 The RAR 5.0 reader was tested with 4,500 changed archives, and the RAR 4.x reader with 3,000, under
@@ -144,6 +163,9 @@ file cache.
 
 CRC32 was the hotspot, so it uses slicing-by-8. BLAKE2sp uses the
 portable C code. A later change can hash the 8 leaves with SIMD.
+
+The RAR 2.0 decoder tests a 4 MB archive in 61 ms. The RAR 1.5 decoder
+unpacks about 43 MB/s (2 MB of OS/2 programs).
 
 The RAR 2.9 decoder unpacks a 230 MB text file (LZ and PPM blocks) in
 1.0 s, and 1 MB of random data in PPM blocks in 24 ms (about 45 MB/s;

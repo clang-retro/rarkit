@@ -19,6 +19,7 @@
 #include "codec.h"
 #include "lzbits.h"
 #include "ppmd_h.h"
+#include "rar_lz.h"
 #include "rarkit/checksum.h"
 
 #include <stdlib.h>
@@ -83,16 +84,16 @@ typedef struct rar3_state {
 } rar3_state;
 
 /* Length and distance slot tables. */
-static const uint8_t ldecode[28] = {
+const uint8_t rk_lz_ldecode[28] = {
     0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56,
     64, 80, 96, 112, 128, 160, 192, 224
 };
-static const uint8_t lbits[28] = {
+const uint8_t rk_lz_lbits[28] = {
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4,
     5, 5, 5, 5
 };
-static const uint8_t sddecode[8] = { 0, 4, 8, 16, 32, 64, 128, 192 };
-static const uint8_t sdbits[8] = { 2, 2, 3, 4, 5, 6, 6, 6 };
+const uint8_t rk_lz_sddecode[8] = { 0, 4, 8, 16, 32, 64, 128, 192 };
+const uint8_t rk_lz_sdbits[8] = { 2, 2, 3, 4, 5, 6, 6, 6 };
 
 static uint32_t ddecode[DC3];
 static uint8_t  dbits[DC3];
@@ -761,7 +762,7 @@ static rk_status match(rar3_state *s, uint32_t dist, unsigned len)
 /* Read the extra bits of a length slot. */
 static unsigned slot_length(bitin *b, unsigned slot, unsigned base)
 {
-    return ldecode[slot] + base + bi_get(b, lbits[slot]);
+    return rk_lz_ldecode[slot] + base + bi_get(b, rk_lz_lbits[slot]);
 }
 
 /* Read a distance after a match length. Returns 0 for bad data. */
@@ -974,7 +975,7 @@ static rk_status lz_step(bitin *b, rar3_state *s, int *step)
     }
     /* 263 to 270: a short match of length 2. */
     sym -= 263;
-    dist = sddecode[sym] + 1u + bi_get(b, sdbits[sym]);
+    dist = rk_lz_sddecode[sym] + 1u + bi_get(b, rk_lz_sdbits[sym]);
     push_dist(s, dist);
     s->last_len = 2;
     return match(s, dist, 2);
