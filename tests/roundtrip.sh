@@ -10,6 +10,7 @@
 # SPDX-License-Identifier: MIT
 set -eu
 
+HERE=$(cd "$(dirname "$0")" && pwd)
 RARKIT=$1
 WORK=$2
 fail=0
@@ -27,9 +28,15 @@ head -c 70001 /dev/urandom > src/sub/deeper/odd.bin
 head -c 3000000 /dev/urandom > src/big.bin
 printf 'utf8\n' > "src/sub/caf$(printf '\303\251').txt"
 
-# Compare two trees. Prints the differences.
+# Compare two trees and print the differences. Python, if present,
+# compares names in Unicode NFC form, because extract tools on macOS
+# can write names in NFD form.
 same_tree() {
-    diff -r "$1" "$2" >/dev/null 2>&1
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -I "$HERE/same_tree.py" "$1" "$2"
+    else
+        diff -r "$1" "$2"
+    fi
 }
 
 check() {
