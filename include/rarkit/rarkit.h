@@ -66,6 +66,7 @@ typedef struct rk_entry {
     unsigned  host_raw;          /* host OS value as stored */
 
     unsigned  method;            /* 0: stored; other values: compressed */
+    int       solid;             /* continues the dictionary of the last file */
     unsigned  version;           /* algorithm version, for codec lookup */
     char      method_text[16];   /* short text for listings, e.g. "m3" */
 
@@ -95,6 +96,11 @@ typedef struct rk_reader {
     int                          solid;
     int                          volume;
     int                          done;
+
+    /* Codec state for solid archives (internal). */
+    const struct rk_codec       *state_codec;
+    void                        *codec_state;
+    rk_entry                    *skipped;   /* last entry, not yet unpacked */
 } rk_reader;
 
 /*
@@ -126,10 +132,17 @@ typedef int (*rk_sink_fn)(void *ctx, const void *data, size_t len);
  *   e    - the entry from the last rk_reader_next call.
  *   sink - receives the data. It can be NULL to only test the data.
  *   ctx  - passed to sink.
+ * In a solid archive, call rk_reader_next and rk_reader_unpack in
+ * archive order. rk_reader_next unpacks a skipped solid entry without
+ * output, because the next entry needs its dictionary.
+ *
  * Returns RK_OK, RK_E_CRC, RK_E_UNSUPPORTED, or another error.
  */
 rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
                            rk_sink_fn sink, void *ctx);
+
+/* Free the memory of a reader. The caller closes the stream. */
+void rk_reader_close(rk_reader *r);
 
 /* -------------------------------------------------------------- writer */
 

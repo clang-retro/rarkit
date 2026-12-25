@@ -249,6 +249,7 @@ static rk_status parse_file_header(rk_reader *r, long long pos,
     e->method = h[25] >= RK4_METHOD_STORE ? h[25] - RK4_METHOD_STORE : 0xFF;
     e->attributes = get32(h + 28);
     e->is_dir = (flags & RK4_LHD_WINDOWMASK) == RK4_LHD_DIRECTORY;
+    e->solid = (flags & RK4_LHD_SOLID) != 0;
     e->encrypted = (flags & RK4_LHD_PASSWORD) != 0;
     e->split = (flags & (RK4_LHD_SPLIT_BEFORE | RK4_LHD_SPLIT_AFTER)) != 0;
     if (e->method == 0)

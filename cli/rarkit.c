@@ -293,6 +293,7 @@ static int for_each_entry(const char *path, entry_fn fn, void *ctx)
         fprintf(stderr, "rarkit: %s: %s\n", path, rk_strerror(st));
         worst = st == RK_E_CRC ? EXIT_CRC : EXIT_FATAL;
     }
+    rk_reader_close(&r);
     fclose(fp);
     return worst;
 }
@@ -349,6 +350,10 @@ static int test_entry(void *ctx, rk_reader *r, rk_entry *e)
     (void)ctx;
     if (e->is_dir)
         return EXIT_OK;
+    if (e->redir_type) {
+        printf("SKIP    %s (link)\n", e->name);
+        return EXIT_WARN;
+    }
     return report(e, rk_reader_unpack(r, e, NULL, NULL));
 }
 

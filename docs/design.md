@@ -25,6 +25,7 @@
   writes its own header blocks. The interface is `rk_format_ops` in
   `src/format.h`.
 - `codec.c`: the codec table and the store codec.
+- `codec_rar5.c`: RAR 5.0 decompression.
 
 ### Format modules
 
@@ -42,15 +43,36 @@ compression information) to the common fields.
 
 ### Codec interface
 
-A codec (`rk_codec` in `src/codec.h`) has a version and a method number
-from the compression information field, and two functions:
+A codec (`rk_codec` in `src/codec.h`) has these functions:
 
+- `accepts`: tells if the codec can unpack an entry (format, method,
+  algorithm version).
 - `unpack`: reads the packed data area, gives unpacked bytes to a sink.
+- `free_state`: frees the state that the codec keeps between entries.
 - `pack`: reads unpacked bytes from a source, writes the packed data.
 
-`rk_codec_find()` selects the codec. The reader and the writer do not
-know how a codec works. To add a codec, add it to `codec_table` in
-`src/codec.c`. Read [clean-room.md](clean-room.md) first.
+`rk_codec_find()` asks each codec in `codec_table` (`src/codec.c`). The
+reader and the writer do not know how a codec works. To add a codec, add
+it to the table. Read [clean-room.md](clean-room.md) first.
+
+### Solid archives
+
+In a solid archive, each file continues the dictionary of the file
+before it. The reader keeps one codec state pointer and gives it to each
+unpack call. If the caller skips a solid entry, `rk_reader_next` unpacks
+it without output first.
+
+### RAR 5.0 decoder
+
+`codec_rar5.c` reads the compressed data as a list of blocks. Each block
+can have new Huffman tables. The decoder writes each byte into a window
+(a ring buffer). Output goes to the sink in large pieces. A filter (delta,
+x86 or ARM) changes a range of the output: the range waits in the window
+until it is complete, then the filter runs on a copy.
+
+The window is the dictionary size, but smaller for a small file in an
+archive that is not solid. A big file gets at least 8 MB, so that a
+4 MB filter range fits. Each buffer comes from `malloc`.
 
 ### How the writer gets the checksums
 
@@ -78,6 +100,7 @@ fields have a fixed size. Thus the output must be seekable.
 | `units` | vint encoding, CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces. |
 | `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, empty directory), archives it as RAR 5.0 with CRC32, RAR 5.0 with BLAKE2sp and RAR 4.x, and extracts it with rarkit and with each installed outside reader (bsdtar, 7z, unrar). Each result must be equal to the source. A changed data byte must give exit code 3. |
 | `unsafe-names` | Names with `..`, a leading `/` or empty parts are not extracted. |
+| `corpus` | `rarkit t` on 37 archives from the libarchive test data, made by RAR. Each gives its expected exit code. Some archives are damaged on purpose. |
 
 The RAR 5.0 reader was tested with 4,500 changed archives, and the RAR 4.x reader with 3,000, under
 AddressSanitizer and UndefinedBehaviorSanitizer, with and without
@@ -97,3 +120,7 @@ file cache.
 
 CRC32 was the hotspot, so it uses slicing-by-8. BLAKE2sp uses the
 portable C code. A later change can hash the 8 leaves with SIMD.
+
+The first RAR 5.0 decoder unpacks about 70 MB/s (a 90 KB ARM program,
+200 runs, process start time removed). A better measure needs larger
+archives from the wild.

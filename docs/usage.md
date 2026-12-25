@@ -46,8 +46,13 @@ rarkit does not extract links. It shows `SKIP` for each link.
 
 ## Limits
 
-- Files are stored without compression.
-- A file that is compressed in the archive shows `SKIP`.
+- rarkit stores files without compression when it makes an archive.
+- rarkit extracts compressed RAR 5.0 files. A compressed RAR 1.5 to 4.x
+  file shows `SKIP`.
+- In a solid archive, each file needs the files before it. rarkit
+  decodes skipped files without output, so `x` and `t` are as slow as a
+  full extract.
+- Links show `SKIP`.
 - Archives with encrypted headers, encrypted files, multivolume
   archives and RAR 1.3 (and earlier) archives are not supported.
 - RAR 4.x stores times in MS-DOS format: local time, 2-second steps,
