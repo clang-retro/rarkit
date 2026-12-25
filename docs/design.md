@@ -4,7 +4,7 @@
 
 | Part | Files | Function |
 |------|-------|----------|
-| Library | `include/rarkit/`, `src/` | Reads and writes the RAR 5.0 archive format. It uses only standard C (`stdio.h`). |
+| Library | `include/rarkit/`, `src/` | Reads and writes the RAR 1.5 to 4.x and RAR 5.0 archive formats. It uses only standard C (`stdio.h`). |
 | Command | `cli/` | The `rarkit` program. `cli/platform.c` has all host-specific code (POSIX and Win32). |
 | Tests | `tests/` | Unit tests, round-trip tests and name safety tests. |
 
@@ -14,13 +14,31 @@
   cursor (`rk_cur`). A read past the end sets an error flag and returns
   zero, so the parse code does not need a check after each field.
 - `checksum.c`: CRC32 (slicing-by-8) and BLAKE2sp.
-- `reader.c`: finds the signature, reads each block and checks its
-  header CRC32, decodes file and service headers and their extra
-  records, and unpacks data through a codec. Unpacked bytes go through
-  the checksum functions before they go to the caller.
-- `writer.c`: writes the signature, the main header, one file header for
-  each entry, and the end header.
+- `reader.c`: the parts of reading that are the same for each format.
+  It finds the signature, selects the format module, and unpacks data
+  through a codec. Unpacked bytes go through the checksum functions
+  before they go to the caller.
+- `writer.c`: the parts of writing that are the same for each format.
+  It copies file data, computes the checksums and writes each header
+  again with the final checksums.
+- `rar5.c` and `rar4.c`: the format modules. Each module only reads and
+  writes its own header blocks. The interface is `rk_format_ops` in
+  `src/format.h`.
 - `codec.c`: the codec table and the store codec.
+
+### Format modules
+
+| Function | Work |
+|----------|------|
+| `read_main` | Read the main archive header after the signature. |
+| `read_entry` | Read blocks until the next file entry, and skip the others. |
+| `write_main` | Write the signature and the main archive header. |
+| `write_entry` | Write one file header. |
+| `write_end` | Write the end of the archive, if the format has one. |
+
+The public `rk_entry` structure is the same for each format. A format
+module changes its own fields (for example, MS-DOS time or the RAR 5.0
+compression information) to the common fields.
 
 ### Codec interface
 
@@ -58,10 +76,10 @@ fields have a fixed size. Thus the output must be seekable.
 | Test | What it checks |
 |------|----------------|
 | `units` | vint encoding, CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces. |
-| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, empty directory), archives it with CRC32 and with BLAKE2sp, and extracts it with rarkit and with each installed outside reader (bsdtar, 7z, unrar). Each result must be equal to the source. A changed data byte must give exit code 3. |
+| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, empty directory), archives it as RAR 5.0 with CRC32, RAR 5.0 with BLAKE2sp and RAR 4.x, and extracts it with rarkit and with each installed outside reader (bsdtar, 7z, unrar). Each result must be equal to the source. A changed data byte must give exit code 3. |
 | `unsafe-names` | Names with `..`, a leading `/` or empty parts are not extracted. |
 
-The reader was also tested with 4,500 changed archives under
+The RAR 5.0 reader was tested with 4,500 changed archives, and the RAR 4.x reader with 3,000, under
 AddressSanitizer and UndefinedBehaviorSanitizer, with and without
 correct header CRC32 values. There were no faults.
 

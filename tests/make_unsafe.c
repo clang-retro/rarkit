@@ -6,7 +6,7 @@
  *
  * SPDX-License-Identifier: MIT
  */
-#include "rarkit/rar5.h"
+#include "rarkit/rarkit.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -34,7 +34,7 @@ int main(int argc, char **argv)
 
     if (argc != 2 || !(fp = fopen(argv[1], "wb")))
         return 2;
-    if (rk_writer_open(&w, fp, RK_HASH_CRC32) != RK_OK)
+    if (rk_writer_open(&w, fp, RK_FORMAT_RAR5, RK_HASH_CRC32) != RK_OK)
         return 2;
     for (i = 0; i < sizeof names / sizeof names[0]; i++) {
         const char *data = "data\n";

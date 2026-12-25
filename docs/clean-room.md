@@ -9,6 +9,9 @@ You can use these sources:
 
 1. The RAR 5.0 technote that RARLAB publishes:
    <https://www.rarlab.com/technote.htm>.
+1. The RAR 1.5 to 4.x technical note (`technote.txt`) that RARLAB puts in
+   its RAR packages. rarkit uses the copy from `rarlinux-4.20.tar.gz`.
+   Only that text file was taken from the package.
 2. Public standards that are not specific to RAR: CRC32 (IEEE 802.3),
    BLAKE2s (RFC 7693), BLAKE2sp (the BLAKE2 paper), AES (FIPS 197),
    PBKDF2 and HMAC-SHA256 (RFC 8018, RFC 2104, FIPS 180-4).
@@ -52,14 +55,21 @@ Thus:
 
 ## Compression
 
-The compression method of RAR 5.0 has no public description from RARLAB.
-The technote tells readers to use the UnRAR source, which is prohibited
-above. Thus rarkit stores files without compression.
+The RAR compression methods (RAR 1.5, 2.0, 2.9 and 5.0) have no public
+description from RARLAB. The technotes tell readers to use the UnRAR
+source, which is prohibited above.
 
-A compression codec can be added only after one of these:
+The project owner decided on 2026-12-25 to add decompression codecs that
+are inferred from archives, with these rules:
 
-- win.rar GmbH gives written permission, or
-- a lawyer approves a different plan.
+- Test archives come only from the wild: archives that other people
+  made, with known contents. Do not make test archives with rar or
+  WinRAR, and do not run unrar on compressed data.
+- Record each codec fact in [format-sources.md](format-sources.md), with
+  its source marked as **A** (see below).
+- Compressed writing comes last, because clause 10 is about re-creating
+  the compression algorithm.
+- Get legal advice before the repository is made public.
 
 The codec interface in `src/codec.h` is ready for a new codec. The
 archive code does not change when a codec is added.
@@ -67,7 +77,12 @@ archive code does not change when a codec is added.
 ## Note about the AI assistant
 
 An AI assistant wrote the first version of this code. Its training data
-can contain the source of UnRAR and of other RAR readers. The assistant
-used only the permitted sources above for the archive layout. Do not use
-the assistant to write a RAR compression codec, because it is not a
-clean-room author for that work.
+can contain the source of UnRAR and of other RAR readers.
+
+- For the archive layout, the assistant used only the permitted sources
+  above.
+- For the codecs, the assistant writes from its own knowledge of the
+  format and checks the result against archives from the wild. This
+  knowledge can come from the prohibited sources. Thus codec work is
+  **not** clean-room work. Format facts with this origin have source
+  **A** in [format-sources.md](format-sources.md).

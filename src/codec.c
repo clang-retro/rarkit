@@ -66,25 +66,24 @@ static rk_status store_pack(rk_source_fn in, void *in_ctx, uint64_t unpacked,
 }
 
 const rk_codec rk_codec_store = {
-    "store", 0, 0, store_unpack, store_pack
+    "store", RK_FORMAT_RAR5, 0, 0, store_unpack, store_pack
 };
 
 static const rk_codec *const codec_table[] = {
     &rk_codec_store
 };
 
-const rk_codec *rk_codec_find(uint64_t comp_info)
+const rk_codec *rk_codec_find(const rk_entry *e)
 {
-    unsigned method = RK_COMP_METHOD(comp_info);
-    unsigned version = RK_COMP_VERSION(comp_info);
     size_t i;
 
-    /* Stored data does not depend on the algorithm version. */
-    if (method == 0)
+    /* Stored data is the same in each format and version. */
+    if (e->method == 0)
         return &rk_codec_store;
     for (i = 0; i < sizeof codec_table / sizeof codec_table[0]; i++)
-        if (codec_table[i]->method == method &&
-            codec_table[i]->version == version)
+        if (codec_table[i]->format == e->format &&
+            codec_table[i]->method == e->method &&
+            codec_table[i]->version == e->version)
             return codec_table[i];
     return NULL;
 }

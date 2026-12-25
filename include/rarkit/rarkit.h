@@ -1,0 +1,187 @@
+/*
+ * rarkit - archive reader and writer for the RAR 1.5 to 4.x and RAR 5.0
+ * archive formats.
+ *
+ * The reader finds the format from the signature. The writer makes the
+ * format that the caller selects. Format details are in rar4.h and rar5.h.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef RARKIT_RARKIT_H
+#define RARKIT_RARKIT_H
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Archive formats. */
+typedef enum rk_format {
+    RK_FORMAT_RAR4 = 4,   /* RAR 1.5 to 4.x layout */
+    RK_FORMAT_RAR5 = 5    /* RAR 5.0 layout */
+} rk_format;
+
+/* Result codes. Negative values are errors. */
+typedef enum rk_status {
+    RK_OK            = 0,
+    RK_EOF           = 1,  /* no more entries */
+    RK_E_IO          = -1, /* read, write or seek failed */
+    RK_E_FORMAT      = -2, /* the data is not a valid archive */
+    RK_E_CRC         = -3, /* a header or data checksum does not match */
+    RK_E_UNSUPPORTED = -4, /* a valid feature that rarkit cannot handle */
+    RK_E_NOMEM       = -5,
+    RK_E_ARG         = -6  /* the caller gave a bad argument */
+} rk_status;
+
+/* Return a short text for a status code. */
+const char *rk_strerror(rk_status st);
+
+/* Kind of attributes in rk_entry.attributes. */
+enum {
+    RK_HOST_WINDOWS = 0,  /* MS-DOS, OS/2 and Windows attribute bits */
+    RK_HOST_UNIX    = 1   /* Unix st_mode */
+};
+
+#define RK_NAME_MAX 4096
+
+/*
+ * One file or directory in an archive. The reader fills all fields.
+ * The writer uses the fields marked "in" and sets the others.
+ */
+typedef struct rk_entry {
+    char      name[RK_NAME_MAX]; /* in: UTF-8, '/' separators, zero ended */
+    int       is_dir;            /* in */
+    uint64_t  unpacked_size;     /* in */
+    uint64_t  attributes;        /* in: see host_os */
+    int       host_os;           /* in: RK_HOST_* */
+    int       has_mtime;         /* in */
+    int64_t   mtime;             /* in: Unix seconds */
+
+    rk_format format;
+    uint64_t  packed_size;
+    int       size_unknown;      /* read until the data ends */
+    unsigned  host_raw;          /* host OS value as stored */
+
+    unsigned  method;            /* 0: stored; other values: compressed */
+    unsigned  version;           /* algorithm version, for codec lookup */
+    char      method_text[16];   /* short text for listings, e.g. "m3" */
+
+    int       has_crc;
+    uint32_t  data_crc;
+    int       has_blake2;
+    uint8_t   blake2[32];
+
+    int       encrypted;
+    int       split;             /* data continues in another volume */
+    uint64_t  redir_type;        /* 0 if not a link */
+    char      redir_target[RK_NAME_MAX];
+
+    long long data_offset;       /* archive position of the data */
+    uint64_t  priv;              /* format-specific header value */
+} rk_entry;
+
+/* -------------------------------------------------------------- reader */
+
+typedef struct rk_reader {
+    FILE                        *fp;
+    rk_format                    format;
+    const struct rk_format_ops  *ops;
+    long long                    sig_offset;   /* SFX module size */
+    long long                    next_block;   /* next header position */
+    uint64_t                     archive_flags; /* as stored */
+    int                          solid;
+    int                          volume;
+    int                          done;
+} rk_reader;
+
+/*
+ * Open an archive for reading. Finds the signature in the first 1 MB,
+ * selects the format and reads the main archive header.
+ *   r  - receives the reader state.
+ *   fp - a binary stream, open for reading and seekable.
+ * Returns RK_OK, or an error. RK_E_UNSUPPORTED is returned for archives
+ * with encrypted headers.
+ */
+rk_status rk_reader_open(rk_reader *r, FILE *fp);
+
+/*
+ * Read the next file or directory entry. The data is not read. Service
+ * blocks (comments, recovery records, NTFS streams) are skipped.
+ *   r - the reader.
+ *   e - receives the entry.
+ * Returns RK_OK, RK_EOF at the end of the archive, or an error.
+ */
+rk_status rk_reader_next(rk_reader *r, rk_entry *e);
+
+/* A sink that receives unpacked data. Returns 0 on success. */
+typedef int (*rk_sink_fn)(void *ctx, const void *data, size_t len);
+
+/*
+ * Unpack the data of the last entry from rk_reader_next and check its
+ * checksums.
+ *   r    - the reader.
+ *   e    - the entry from the last rk_reader_next call.
+ *   sink - receives the data. It can be NULL to only test the data.
+ *   ctx  - passed to sink.
+ * Returns RK_OK, RK_E_CRC, RK_E_UNSUPPORTED, or another error.
+ */
+rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
+                           rk_sink_fn sink, void *ctx);
+
+/* -------------------------------------------------------------- writer */
+
+/* Checksum choice for new entries. */
+typedef enum rk_hash {
+    RK_HASH_CRC32  = 0,
+    RK_HASH_BLAKE2 = 1   /* RAR 5.0 only */
+} rk_hash;
+
+typedef struct rk_writer {
+    FILE                        *fp;
+    rk_format                    format;
+    const struct rk_format_ops  *ops;
+    rk_hash                      hash;
+} rk_writer;
+
+/*
+ * Start a new archive. Writes the signature and the main archive header.
+ *   w      - receives the writer state.
+ *   fp     - a binary stream, open for writing and seekable.
+ *   format - the archive format to write.
+ *   hash   - the checksum to store for each file.
+ * Returns RK_OK, RK_E_IO, or RK_E_ARG if the format cannot store the hash.
+ */
+rk_status rk_writer_open(rk_writer *w, FILE *fp, rk_format format,
+                         rk_hash hash);
+
+/* A source that gives file data. Returns bytes read, 0 at end, -1 on error. */
+typedef long (*rk_source_fn)(void *ctx, void *buf, size_t len);
+
+/*
+ * Add one entry. File data comes from the source and is stored without
+ * compression.
+ *   w      - the writer.
+ *   e      - the entry. Set the fields marked "in". The other fields are
+ *            set by this function.
+ *   source - gives exactly e->unpacked_size bytes. NULL for directories.
+ *   ctx    - passed to source.
+ * Returns RK_OK, or an error. RK_E_FORMAT if the source gives a different
+ * number of bytes than e->unpacked_size.
+ */
+rk_status rk_writer_add(rk_writer *w, rk_entry *e,
+                        rk_source_fn source, void *ctx);
+
+/*
+ * Finish the archive. The caller closes the stream.
+ * Returns RK_OK or RK_E_IO.
+ */
+rk_status rk_writer_close(rk_writer *w);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

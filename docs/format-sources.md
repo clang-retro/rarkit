@@ -8,6 +8,14 @@ Sources:
 - **T**: RAR 5.0 technote, <https://www.rarlab.com/technote.htm>,
   read 2026-12-24. SHA-256 of the HTML page:
   `37fe890e2c02c4d3bc6f5e8c617f368175ebbb924e0608c52a99b986cea4dc96`.
+- **T4**: "RAR version 4.20 - Technical information", `rar/technote.txt`
+  in <https://www.rarlab.com/rar/rarlinux-4.2.0.tar.gz>, read 2026-12-25.
+  SHA-256 of the text file:
+  `3961b97fee851f39da8d74adcd1a97d9631976c718c8367073a0cb23231bfbda`.
+  The RAR 3.60 copy (`a182ea66...748ea3`) is the same except for the
+  version line and one host OS name.
+- **A**: the AI assistant's own knowledge. This is not clean-room. See
+  [clean-room.md](clean-room.md).
 - **S**: a public standard (named in the row).
 - **O**: observed behavior of an outside reader, with the test that shows
   it. Readers: unrar 7.12 freeware (Linux x64, binary SHA-256
@@ -18,28 +26,58 @@ Sources:
 |------|------|--------|
 | vint: 7 bits per byte, low bits first, bit 7 means "more bytes", at most 10 bytes | `src/bytes.c` | T, "vint" |
 | Fixed-size integers are little-endian | `src/bytes.c` | T, "byte, uint16, uint32, uint64" |
-| RAR 5.0 signature `52 61 72 21 1A 07 01 00`; RAR 4.x signature `52 61 72 21 1A 07 00` | `src/reader.c`, `src/writer.c` | T, "RAR 5.0 signature" |
+| RAR 5.0 signature `52 61 72 21 1A 07 01 00`; RAR 4.x signature `52 61 72 21 1A 07 00` | `src/rar5.c` | T, "RAR 5.0 signature" |
 | Search for the signature in the first 1 MB (SFX module) | `src/reader.c` | T, "Self-extracting module" |
-| Block: CRC32, size (vint, at most 3 bytes), type, flags, extra size, data size, fields, extra area, data area | `src/reader.c`, `src/writer.c` | T, "General archive block format" |
-| Header CRC32 covers the size field through the end of the extra area | `src/reader.c`, `src/writer.c` | T, "General archive block format" |
+| Block: CRC32, size (vint, at most 3 bytes), type, flags, extra size, data size, fields, extra area, data area | `src/rar5.c` | T, "General archive block format" |
+| Header CRC32 covers the size field through the end of the extra area | `src/rar5.c` | T, "General archive block format" |
 | Header types 1 main, 2 file, 3 service, 4 encryption, 5 end | `include/rarkit/rar5.h` | T |
 | Common header flags 0x0001 to 0x0040 | `include/rarkit/rar5.h` | T |
-| Extra record: size (from type), type, data. Unknown records are skipped | `src/reader.c` | T, "General extra area format" |
-| Archive layout order: signature, main header, files, end header | `src/writer.c` | T, "General archive layout" |
-| Main header fields and archive flags | `src/reader.c` | T, "Main archive header" |
-| File header fields: file flags, unpacked size, attributes, mtime, CRC32, compression information, host OS, name | `src/reader.c`, `src/writer.c` | T, "File header and service header" |
+| Extra record: size (from type), type, data. Unknown records are skipped | `src/rar5.c` | T, "General extra area format" |
+| Archive layout order: signature, main header, files, end header | `src/rar5.c` | T, "General archive layout" |
+| Main header fields and archive flags | `src/rar5.c` | T, "Main archive header" |
+| File header fields: file flags, unpacked size, attributes, mtime, CRC32, compression information, host OS, name | `src/rar5.c` | T, "File header and service header" |
 | File flags 0x01 directory, 0x02 mtime, 0x04 CRC32, 0x08 size unknown | `include/rarkit/rar5.h` | T |
-| Compression information bit fields; method 0 is "no compression" | `include/rarkit/rar5.h`, `src/codec.c` | T |
-| Host OS 0 Windows, 1 Unix; names use `/` and UTF-8 | `src/writer.c`, `cli/rarkit.c` | T |
+| Compression information bit fields; method 0 is "no compression" | `include/rarkit/rar5.h`, `src/rar5.c` | T |
+| Host OS 0 Windows, 1 Unix; names use `/` and UTF-8 | `src/rar5.c`, `cli/rarkit.c` | T |
 | Extra record types 0x01 to 0x07 | `include/rarkit/rar5.h` | T |
-| File hash record: type 0 is BLAKE2sp, 32 bytes | `src/reader.c`, `src/writer.c` | T, "File hash record" |
-| File time record flags and fields | `src/reader.c` | T, "File time record" |
-| Redirection record fields | `src/reader.c` | T, "File system redirection record" |
-| End of archive header, flag 0x0001 "not last volume" | `src/writer.c` | T |
-| Service header names CMT, QO, ACL, STM, RR | `cli/rarkit.c` skips service headers | T |
+| File hash record: type 0 is BLAKE2sp, 32 bytes | `src/rar5.c` | T, "File hash record" |
+| File time record flags and fields | `src/rar5.c` | T, "File time record" |
+| Redirection record fields | `src/rar5.c` | T, "File system redirection record" |
+| End of archive header, flag 0x0001 "not last volume" | `src/rar5.c` | T |
+| Service header names CMT, QO, ACL, STM, RR | `src/rar5.c` skips service headers | T |
 | CRC32 polynomial 0xEDB88320 (reflected), check value 0xCBF43926 | `src/checksum.c` | S: IEEE 802.3; CRC catalogue |
 | BLAKE2s compression function, IV, sigma, parameter block | `src/checksum.c` | S: RFC 7693; BLAKE2 paper, table 2 |
 | BLAKE2sp: 8 leaves, fanout 8, depth 2, inner length 32, 64-byte blocks given in turn to each leaf, root at depth 1, last-node flag on leaf 7 and root | `src/checksum.c` | S: BLAKE2 paper, section 2.10. Values tested with Python `hashlib` tree parameters (`tests/blake2sp_ref.py`) |
-| A directory entry must have a data size field (value 0), or bsdtar says "no data found in file/service block" | `src/writer.c` | O: bsdtar, `tests/roundtrip.sh` |
+| A directory entry must have a data size field (value 0), or bsdtar says "no data found in file/service block" | `src/rar5.c` | O: bsdtar, `tests/roundtrip.sh` |
 | unrar changes names to the current locale; the test uses `LC_ALL=C.UTF-8` | `tests/roundtrip.sh` | O: unrar |
 | Unix attributes are the `st_mode` value; unrar shows them as `-rw-r--r--` | `cli/platform.c` | O: `unrar lt` on a rarkit archive |
+
+## RAR 1.5 to 4.x
+
+| Fact | Code | Source |
+|------|------|--------|
+| Marker block is the fixed bytes `52 61 72 21 1A 07 00` | `src/rar4.c` | T4, "Marker block" |
+| The format is valid for RAR 1.50 and later | `docs/usage.md` | T4, first line |
+| SFX: search for the marker block; the SFX module does not contain it | `src/reader.c` | T4, application note 1 |
+| Block: HEAD_CRC (2), HEAD_TYPE (1), HEAD_FLAGS (2), HEAD_SIZE (2), ADD_SIZE (4) if flag 0x8000 | `src/rar4.c` | T4, "Archive file consists of..." |
+| Block types 0x72 to 0x7A | `include/rarkit/rar4.h` | T4 |
+| Archive processing order and how to skip blocks | `src/rar4.c` | T4, steps 1 to 6 |
+| Archive header fields; HEAD_CRC covers HEAD_TYPE to RESERVED2 | `src/rar4.c` | T4, "Archive header" |
+| Archive header flags; 0x0080 means encrypted headers | `include/rarkit/rar4.h` | T4 |
+| File header fields and offsets | `src/rar4.c` | T4, "File header" |
+| File header flags; directory is window bits 7-5 all set | `include/rarkit/rar4.h` | T4 |
+| HIGH_PACK_SIZE and HIGH_UNP_SIZE with flag 0x100 | `src/rar4.c` | T4 |
+| Flag 0x200 without a zero byte in FILE_NAME means a UTF-8 name | `src/rar4.c` | T4 |
+| HOST_OS values 0 to 5 | `include/rarkit/rar4.h` | T4 |
+| METHOD 0x30 is "storing" | `include/rarkit/rar4.h` | T4 |
+| UNP_VER is 10 * major + minor | `src/rar4.c` | T4 |
+| FTIME is "standard MS DOS format" | `src/rar4.c` | T4 |
+| MS-DOS date and time bit fields (year since 1980, month, day, hour, minute, second / 2) | `src/rar4.c` | S: Microsoft FAT specification, directory entry |
+| CRC polynomial 0xEDB88320; a 2-byte CRC is the low 16 bits | `src/rar4.c` | T4, application note 2 |
+| A file header CRC over the whole header (HEAD_TYPE to the end of HEAD_SIZE) is accepted by unrar 7.12 and 7-Zip. The technote text ("HEAD_TYPE to FILEATTR and file name") can also mean a shorter range, so the reader accepts both | `src/rar4.c` | O: `tests/roundtrip.sh` (rar4) |
+| An archive without an end block is accepted by unrar 7.12 and 7-Zip | `src/rar4.c` | O: `tests/roundtrip.sh` (rar4) |
+| unrar 7.12 shows an archive with UNP_VER 20 and METHOD 0x30 as "RAR 1.5(v20) -m0" | `src/rar4.c` | O: `unrar lt` |
+| '/' separators with HOST_OS 3 (Unix) extract correctly in unrar 7.12 and 7-Zip | `src/rar4.c` | O: `tests/roundtrip.sh` (rar4) |
+| Names from MS-DOS, OS/2 and Windows hosts use `\` between directories | `src/rar4.c` | Assumption: the usual separator on these systems. Not in T4 |
+| Names that are not UTF-8 use code page 437 | `src/rar4.c` | Assumption: the usual MS-DOS character set. Not in T4 |
+| Code page 437 to Unicode table | `src/rar4.c` | S: IBM code page 437, table made with Python's `cp437` codec |
