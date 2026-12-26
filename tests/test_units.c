@@ -344,6 +344,26 @@ static void test_rar5_pack(void)
         }
     }
     roundtrip_rar5(d, n, "pack mixed");
+
+    /*
+     * x86-like code: CALL instructions to 50 targets, so the encoder
+     * selects the x86 filter. Some addresses are near the 16 MB limits
+     * of the filter rule.
+     */
+    for (i = 0; i + 5 <= n; i += 5) {
+        uint32_t target, rel;
+        x = x * 1103515245u + 12345u;
+        target = (x >> 8) % 50 * 4096;
+        if ((x >> 4) % 17 == 0)
+            target = 0x1000000u - 2 - (uint32_t)(x % 64);
+        rel = target - (uint32_t)(i + 5);
+        d[i] = (x >> 20) % 9 == 0 ? 0xE9 : 0xE8;
+        d[i + 1] = (uint8_t)rel;
+        d[i + 2] = (uint8_t)(rel >> 8);
+        d[i + 3] = (uint8_t)(rel >> 16);
+        d[i + 4] = (uint8_t)(rel >> 24);
+    }
+    roundtrip_rar5(d, n, "pack x86 calls");
     free(d);
 }
 

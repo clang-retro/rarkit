@@ -22,6 +22,7 @@ add_library(rarkit
   src/codec_rar15.c
   src/lzpack.c
   src/pack_rar5.c
+  src/x86filter.c
   src/ppmd_h.c
   src/rar4.c
   src/rar5.c

@@ -156,6 +156,29 @@ Parts:
   with extra zero vint groups, so the header has the same length when
   it is written again.
 
+### x86 filter
+
+`x86filter.c` changes the relative address of each x86 CALL (E8) and
+JMP (E9) to an absolute one, so that calls to one function give the
+same bytes. The encoder reads each file in ranges of a quarter of the
+dictionary (at most 1 MB). For each range, `rk_x86_useful` counts the
+calls with near targets whose absolute address repeats, and those whose
+relative address repeats. The range is filtered if absolute repeats are
+16 or more and more than 2 times the relative repeats. Before the first
+token that reaches into a filtered range, the encoder writes the filter
+symbol of the range.
+
+A first test that only counted E8/E9 bytes selected Go program code,
+where the filter makes the data 5% larger. The repeat test does not
+select it.
+
+| File | `-m3` | `-m3` with filter |
+|------|------|------|
+| w32.exe (Windows, 90 KB) | 43,632 | 41,662 |
+| w64.exe (Windows, 100 KB) | 47,341 | 45,553 |
+| lto-dump (Linux C++, 29 MB) | 10,141,696 | 9,504,755 |
+| dockerd, first 8 MB (Go) | 974,951 | 974,951 (not selected) |
+
 ### Solid writing
 
 With `rk_writer_set_solid`, the writer keeps one encoder state for all

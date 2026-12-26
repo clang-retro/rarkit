@@ -16,6 +16,7 @@
  */
 #include "codec.h"
 #include "lzpack.h"
+#include "x86filter.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -34,19 +35,49 @@
 #define BLOCK_TOKENS  (1u << 17) /* most tokens in one block */
 
 /* Main table symbols. */
+#define SYM_FILTER      256      /* a filter range follows */
 #define SYM_REPEAT_LAST 257      /* last distance and last length */
 #define SYM_REP0        258      /* 258 to 261: one of the last distances */
 #define SYM_MATCH0      262      /* 262 and up: length slots */
 
+#define FILTER_E8E9     2        /* filter type: x86 CALL and JMP */
+#define XQ_MAX          64       /* filter ranges read but not yet coded */
+
 /* --------------------------------------------------------------- types */
 
-enum { TOK_LIT, TOK_MATCH, TOK_REP, TOK_LAST };
+/* A filter range: its start in the file and its length. */
+typedef struct xrange {
+    uint64_t start;
+    uint32_t len;
+} xrange;
+
+/*
+ * A source that applies the x86 filter. It reads the file in ranges.
+ * A range that looks like x86 code is filtered, and goes in a queue
+ * until the encoder writes its filter symbol.
+ */
+typedef struct xsrc {
+    rk_source_fn in;
+    void        *in_ctx;
+    uint64_t     remain;     /* file bytes not yet read */
+    uint8_t     *buf;        /* the current range */
+    void        *scratch;    /* memory for rk_x86_useful */
+    size_t       size;       /* the range size */
+    size_t       len, pos;   /* bytes in buf, bytes given out */
+    uint64_t     offset;     /* file position of buf[0] */
+    xrange       q[XQ_MAX];  /* filtered ranges, oldest first */
+    unsigned     qhead, qcount;
+} xsrc;
+
+enum { TOK_LIT, TOK_MATCH, TOK_REP, TOK_LAST, TOK_FILTER };
 
 /* One coded item. */
 typedef struct token {
     uint8_t  kind;      /* TOK_* */
-    uint16_t len;       /* match length, as the decoder copies it */
-    uint32_t val;       /* literal byte, distance, or repeat index */
+    uint32_t len;       /* match length, as the decoder copies it, or
+                           the filter range length */
+    uint32_t val;       /* literal byte, distance, repeat index, or the
+                           filter start after the current position */
 } token;
 
 /* A choice of how to code the bytes at one position. */
@@ -97,6 +128,8 @@ typedef struct rar5_enc {
     rk_write_fn out;
     void       *out_ctx;
     uint64_t    packed;
+    xsrc       *xs;         /* the x86 filter source of the file */
+    uint64_t    fpos;       /* file position of the next token */
 } rar5_enc;
 
 /* ---------------------------------------------------- slot arithmetic */
@@ -181,7 +214,7 @@ static void consider(choice *best, int kind, unsigned len, uint64_t val)
 {
     choice c;
     c.t.kind = (uint8_t)kind;
-    c.t.len = (uint16_t)len;
+    c.t.len = len;
     c.t.val = (uint32_t)val;
     c.score = token_score(&c.t);
     if (c.score > best->score)
@@ -281,6 +314,9 @@ static void count_tokens(const token *tok, size_t n, uint32_t *freq)
             break;
         case TOK_LAST:
             freq[T_MAIN + SYM_REPEAT_LAST]++;
+            break;
+        case TOK_FILTER:
+            freq[T_MAIN + SYM_FILTER]++;
             break;
         case TOK_REP:
             freq[T_MAIN + SYM_REP0 + tk->val]++;
@@ -450,6 +486,16 @@ static uint64_t block_bits(const uint32_t *freq)
     return bits;
 }
 
+/* Write a filter start or length: 2 bits of byte count - 1, then the
+   bytes, low byte first. */
+static void put_filter_value(bitout *b, uint32_t v)
+{
+    unsigned n = v < 0x100 ? 1 : v < 0x10000 ? 2 : v < 0x1000000 ? 3 : 4, i;
+    bo_put(b, n - 1, 2);
+    for (i = 0; i < n; i++)
+        bo_put(b, (v >> (8 * i)) & 0xFF, 8);
+}
+
 /* Write the symbols of tokens. */
 static void put_tokens(const token *tok, size_t n, bitout *b,
                        const tables *t)
@@ -465,6 +511,13 @@ static void put_tokens(const token *tok, size_t n, bitout *b,
             break;
         case TOK_LAST:
             put_sym(b, t, T_MAIN + SYM_REPEAT_LAST);
+            break;
+        case TOK_FILTER:
+            /* Start and length, then the type: E8E9 (2). */
+            put_sym(b, t, T_MAIN + SYM_FILTER);
+            put_filter_value(b, tk->val);
+            put_filter_value(b, tk->len);
+            bo_put(b, FILTER_E8E9, 3);
             break;
         case TOK_REP:
             put_sym(b, t, T_MAIN + SYM_REP0 + tk->val);
@@ -637,11 +690,38 @@ static rk_status end_chunk(rar5_enc *e, int last)
 }
 
 /* Add a token, and end the chunk when it is full. */
-static rk_status emit(rar5_enc *e, const token *t)
+static rk_status add_token(rar5_enc *e, const token *t)
 {
     e->tok[e->ntok++] = *t;
-    track(e, t);
     return e->ntok - e->chunk_start == CHUNK_TOKENS ? end_chunk(e, 0) : RK_OK;
+}
+
+/*
+ * Add a token. Before a token that reaches into a filtered range, add
+ * the filter symbol of the range: the decoder must know the range before
+ * it writes the first byte of it.
+ */
+static rk_status emit(rar5_enc *e, const token *t)
+{
+    xsrc *xs = e->xs;
+    rk_status st = RK_OK;
+
+    while (st == RK_OK && xs && xs->qcount > 0 &&
+           xs->q[xs->qhead].start < e->fpos + t->len) {
+        const xrange *r = &xs->q[xs->qhead];
+        token f;
+        f.kind = TOK_FILTER;
+        f.len = r->len;
+        f.val = (uint32_t)(r->start - e->fpos);   /* tokens end at or before start */
+        xs->qhead = (xs->qhead + 1) % XQ_MAX;
+        xs->qcount--;
+        st = add_token(e, &f);
+    }
+    if (st != RK_OK)
+        return st;
+    e->fpos += t->len;
+    track(e, t);
+    return add_token(e, t);
 }
 
 /* ---------------------------------------------------------------- pack */
@@ -752,7 +832,7 @@ static void relax(opt_node *node, uint32_t i, uint32_t j, unsigned price,
         node[j].price = p;
         node[j].from = i;
         node[j].t.kind = (uint8_t)kind;
-        node[j].t.len = (uint16_t)len;
+        node[j].t.len = len;
         node[j].t.val = val;
     }
 }
@@ -767,7 +847,7 @@ static void end_with(opt_node *node, uint32_t i, int kind, unsigned len,
     opt_node *n = &node[i + len];
     n->from = i;
     n->t.kind = (uint8_t)kind;
-    n->t.len = (uint16_t)len;
+    n->t.len = len;
     n->t.val = val;
 }
 
@@ -970,12 +1050,81 @@ static rar5_enc *enc_new(const rk_pack_args *a, int more)
     return e;
 }
 
+/*
+ * Read from the file through the x86 filter. This is the source of the
+ * match finder (rk_source_fn).
+ */
+static long xsrc_read(void *ctx, void *buf, size_t len)
+{
+    xsrc *xs = (xsrc *)ctx;
+
+    if (xs->pos == xs->len) {
+        /* Read the next range, then filter it if it looks like code. */
+        size_t want = xs->remain < xs->size ? (size_t)xs->remain : xs->size;
+        size_t got = 0;
+        if (want == 0)
+            return 0;
+        while (got < want) {
+            long n = xs->in(xs->in_ctx, xs->buf + got, want - got);
+            if (n <= 0)
+                return n < 0 ? -1 : 0;
+            got += (size_t)n;
+        }
+        xs->offset += xs->len;
+        xs->len = got;
+        xs->pos = 0;
+        xs->remain -= got;
+        if (got >= 64 && xs->qcount < XQ_MAX &&
+            rk_x86_useful(xs->buf, got, (uint32_t)xs->offset, xs->scratch)) {
+            xrange *r = &xs->q[(xs->qhead + xs->qcount) % XQ_MAX];
+            rk_x86_encode(xs->buf, got, (uint32_t)xs->offset);
+            r->start = xs->offset;
+            r->len = (uint32_t)got;
+            xs->qcount++;
+        }
+    }
+    if (len > xs->len - xs->pos)
+        len = xs->len - xs->pos;
+    memcpy(buf, xs->buf + xs->pos, len);
+    xs->pos += len;
+    return (long)len;
+}
+
 rk_status rk_rar5_pack(rk_pack_args *a)
 {
     rar5_enc *e = a->state ? (rar5_enc *)*a->state : NULL;
+    unsigned log = a->dict_log > RK_RAR5_MAX_DICT_LOG ? RK_RAR5_MAX_DICT_LOG
+                                                     : a->dict_log;
+    rk_pack_args fa = *a;
+    xsrc *xs;
     rk_status st;
 
     a->packed = 0;
+
+    /*
+     * Filter ranges are a quarter of the dictionary, at most 1 MB, so
+     * that a decoder with a window of the dictionary size can hold a
+     * range that waits for its end.
+     */
+    xs = (xsrc *)calloc(1, sizeof *xs);
+    if (!xs)
+        return RK_E_NOMEM;
+    xs->in = a->in;
+    xs->in_ctx = a->in_ctx;
+    xs->remain = a->unpacked;
+    xs->size = ((size_t)0x20000 << log) / 4;
+    if (xs->size > 0x100000)
+        xs->size = 0x100000;
+    xs->buf = (uint8_t *)malloc(xs->size);
+    xs->scratch = malloc(RK_X86_SCRATCH);
+    if (!xs->buf || !xs->scratch) {
+        free(xs->buf);
+        free(xs->scratch);
+        free(xs);
+        return RK_E_NOMEM;
+    }
+    fa.in = xsrc_read;
+    fa.in_ctx = xs;
 
     /*
      * A solid file continues the encoder of the file before it: its
@@ -983,27 +1132,33 @@ rk_status rk_rar5_pack(rk_pack_args *a)
      * them. Other files start a new encoder.
      */
     if (e && a->solid) {
-        lzmf_next_source(&e->mf, a->in, a->in_ctx, a->unpacked);
+        lzmf_next_source(&e->mf, fa.in, fa.in_ctx, a->unpacked);
     } else {
         if (e)
             enc_free(e);
-        e = enc_new(a, a->state != NULL);
+        e = enc_new(&fa, a->state != NULL);
         if (a->state)
             *a->state = e;
-        if (!e)
-            return RK_E_NOMEM;
     }
-    e->out = a->out;
-    e->out_ctx = a->out_ctx;
-    e->packed = 0;
-
-    st = e->cfg.parse == PARSE_PRICE ? encode_price(e) : encode(e);
-    if (st == RK_OK)
-        st = rk_source_at_end(a->in, a->in_ctx);
-    a->packed = e->packed;
-
-    if (!a->state)
-        enc_free(e);
+    if (e) {
+        e->out = a->out;
+        e->out_ctx = a->out_ctx;
+        e->packed = 0;
+        e->xs = xs;
+        e->fpos = 0;
+        st = e->cfg.parse == PARSE_PRICE ? encode_price(e) : encode(e);
+        e->xs = NULL;
+        if (st == RK_OK)
+            st = rk_source_at_end(a->in, a->in_ctx);
+        a->packed = e->packed;
+        if (!a->state)
+            enc_free(e);
+    } else {
+        st = RK_E_NOMEM;
+    }
+    free(xs->buf);
+    free(xs->scratch);
+    free(xs);
     return st;
 }
 
