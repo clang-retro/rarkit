@@ -98,13 +98,24 @@ RAR 1.5 archives in `tests/wild/archives.txt` and
 
 | Fact | Code |
 |------|------|
-| Fixed prefix codes L1, L2 and HF0 to HF4: shortest length, the first 16-bit value of each longer length, and the first symbol of each length | `src/codec_rar15.c`, `decode_num` |
-| Adaptive lists: bytes (`chset`), short distances (`chset_a`), long distances (`chset_b`) and flags bytes (`chset_c`); each entry has a use counter in its low byte; 7 groups of 32 entries | `init_huff`, `corr_huff` |
-| A flags byte gives 1 or 2 bits for each item: literal, long match or short match; the order of literal and long match depends on two counters | `step`, `get_flags_buf` |
-| Short match codes: two code sets, chosen by an average of short lengths; code 9 repeats the last match, 10-13 use the last 4 distances, 14 is a long length with a 15-bit distance; code 10 with length 0x101 switches the code of one entry | `short_lz` |
-| Long match: the length code and the distance code are chosen by averages; distance = (list entry high byte, 8 more bits) >> 1; length + 3, + 1 for distance >= max_dist3, + 8 for distance <= 256 | `long_lz` |
+| Fixed prefix codes L1, L2 and HF0 to HF4: shortest length, the first 16-bit value of each longer length, and the first symbol of each length | `src/rar15_model.c`, `r15_decode` |
+| Adaptive lists: bytes (`chset`), short distances (`chset_a`), long distances (`chset_b`) and flags bytes (`chset_c`); each entry has a use counter in its low byte; 7 groups of 32 entries | `r15_init`, `corr_huff` |
+| A flags byte gives 1 or 2 bits for each item: literal, long match or short match; the order of literal and long match depends on two counters | `src/codec_rar15.c`, `step`, `get_flags_buf` |
+| Short match codes: two code sets, chosen by an average of short lengths; code 9 repeats the last match, 10-13 use the last 4 distances, 14 is a long length with a 15-bit distance; code 10 with length 0x101 switches the code of one entry | `short_lz`, `r15_short_code_of` |
+| Long match: the length code and the distance code are chosen by averages; distance = (list entry high byte, 8 more bits) >> 1; length + 3, + 1 for distance >= max_dist3, + 8 for distance <= 256 | `long_lz`, `r15_long_finish` |
 | Run mode after 16 literals: a literal symbol 0 (next 16 bits > 0xFFF) is 256; place -1 means "end run mode" or a match of length 3 or 4 | `byte_decode` |
-| Start values: average place 0x3500, max_dist3 0x2001, counters 0x80 | `state_for_entry` |
+| Start values: average place 0x3500, max_dist3 0x2001, counters 0x80 | `r15_init` |
+
+The encoder (`src/pack_rar15.c`) uses the same model (`src/rar15_model.c`)
+in reverse, and these facts:
+
+| Fact | Code | Source |
+|------|------|--------|
+| While buf60 is 0, the bits of code 1 (or 3) are a prefix of the bits of code 14, so the decoder never finds code 14. The encoder first switches buf60 with code 10 and length 0x101 | `short_entry_ok`, `put_item` | A, from the code tables above |
+| The fixed codes L1 and L2 have symbols 0 to 255; HF0 to HF4 have symbols 0 to 256 | `make_codes` | A, from the code tables above |
+| The dictionary is 64 KB: dictionary bits 0 in the file header | `rk_writer_add` | A; checked with 7-Zip 25.01 on rarkit archives |
+| rarkit compression is within 1% of the RAR 1.5 archives in `tests/wild/archives.txt` (CONO005C, CONP005C, CONR005C), for the same files | none | O: `rarkit a -15` on the files from those archives |
+| 7-Zip 25.01 extracts rarkit RAR 1.5 archives: levels 1 to 5, solid, files to 1.5 MB with distances to 64 KB | none | O: `tests/roundtrip.sh` (rar15, rar15solid) and synthetic files |
 
 ## RAR 2.0 compression (source A)
 
@@ -119,6 +130,18 @@ archives and audio blocks included).
 | 48 distance slots up to 1 MB; length + 1 for distance >= 0x2000 and + 1 more for >= 0x40000; with an old distance, also + 1 for >= 0x101 | `ddecode2`, `step` |
 | Each match goes into a ring of 4 old distances | `match` |
 | Audio: prediction from the last sample, 4 last deltas and the delta of the other channel, with 5 weights from -16 to 16 that change every 32 samples by the smallest of 11 error sums | `decode_audio` |
+
+The encoder (`src/pack_rar2.c`) uses the facts above in reverse, and
+these facts:
+
+| Fact | Code | Source |
+|------|------|--------|
+| A block does not start at a byte. Each block after the first starts with symbol 269 in the old tables; the stream has no end code | `r2_write_block` | A; checked with 7-Zip 25.01 on rarkit archives |
+| A solid file can start with symbol 269 in the tables of the file before it. The encoder gives symbol 269 a code in each block of a solid archive | `r2_write_block` | A; checked with 7-Zip 25.01 on rarkit solid archives |
+| A repeat with symbol 256 or 257-260 also goes into the ring of old distances, so the ring can hold one distance two times | `lzformat.push_history` | A, from `match` above |
+| Distance slots are the same as RAR 2.9 up to 1 MB; the short symbols and length slots also | `lz_rar_dist_slot` | A, from the tables above |
+| The largest dictionary is 1 MB: dictionary bits 4 in the file header | `rk_writer_add` | A; checked with 7-Zip 25.01 |
+| bsdtar 3.7.2 does not read the RAR 2.0 or RAR 1.5 algorithm ("Invalid or incomplete multibyte or wide character" from the Huffman decoder), also in WinRAR archives | none | O: bsdtar on `tests/wild` RAR 2.0 archives and on rarkit archives |
 
 ## RAR 2.9 compression (source A)
 
@@ -158,6 +181,7 @@ these facts:
 | bsdtar 3.7.2 does not read solid RAR 4.x archives ("RAR solid archive support unavailable") | none | O: bsdtar on rarkit archives |
 | In a solid archive, a directory without flag 0x0010 starts a new solid group for 7-Zip, and the next file fails with "Data Error" | `rk_writer_add` | O: 7-Zip 25.01 on rarkit archives |
 | UNP_VER 29, METHOD 0x31 to 0x35, dictionary bits 5-7 = log2(dictionary / 64 KB) | `rar4_write_entry` | T4, and O: corpus archives |
+| UNP_VER 20 and 15 select the RAR 2.0 and RAR 1.5 algorithms | `rar4_write_entry` | A, and O: `tests/wild` archives |
 
 ## PPMd variant H (source A)
 
@@ -205,7 +229,23 @@ coder. These facts come from the AI assistant's own knowledge (source
 | Names that are not UTF-8 use code page 437 | `src/rar4.c` | Assumption: the usual MS-DOS character set. Not in T4 |
 | Code page 437 to Unicode table | `src/rar4.c` | S: IBM code page 437, table made with Python's `cp437` codec |
 
-## Encryption
+## RAR 1.3 and 1.4
+
+The RAR 1.3 technote is not available. No RAR 1.3 archives from the
+wild were found. The layout below was found with unrar 7.12 on stored
+archives that we made by hand (the rules permit unrar on stored data).
+`tests/make_rar13.c` writes the same archives for the tests.
+
+| Fact | Code | Source |
+|------|------|--------|
+| The archive starts with the signature `52 45 7E 5E` ("RE~^"), at offset 0 only | `src/rar4.c` | A; O: unrar 7.12 |
+| Main header after the signature: HeadSize (2, counted from the signature, with the comment), flags (1). Flag 0x01 volume, 0x02 comment, 0x08 solid. With flag 0x02, a 2-byte length and the comment follow | `src/rar4.c` | A; O: unrar 7.12 (the solid flag is not checked) |
+| File header: PackSize (4), UnpSize (4), checksum (2), HeadSize (2, with the comment), DOS time (4), attributes (1), flags (1), UnpVer (1), NameSize (1), Method (1), then the name. The data starts HeadSize bytes after the header start | `src/rar4.c` | A; O: unrar 7.12 |
+| File flags: 0x01 continued from the last volume, 0x02 continued in the next volume, 0x04 encrypted, 0x08 comment | `src/rar4.c` | A; O: unrar 7.12 for 0x04 and 0x08 |
+| UnpVer 2 means RAR 1.3 compression; other values mean RAR 1.0. Method 0 means stored. unrar shows such an archive as "RAR 1.4", "v13 -m0" | `src/rar4.c` | A; O: `unrar lt` |
+| The checksum is 16 bits, starting at 0: for each byte, add the byte, then turn the sum left by 1 bit | `src/checksum.c`, `rk_sum16` | A; O: unrar 7.12 accepts correct values and reports a changed byte |
+| RAR 1.3 compression is the RAR 1.5 algorithm | `src/codec_rar15.c` | A; not checked: no compressed RAR 1.3 archive from the wild |
+
 
 The test archives with a known password are in `tests/corpus`:
 `rarfile/rar5-psw.rar`, `rar5-hpsw.rar`, `rar5-psw-blake.rar`,
@@ -232,7 +272,11 @@ correct.
 | HMAC | `src/crypto.c` | S: RFC 2104 |
 | PBKDF2 | `src/crypto.c` | S: RFC 8018 |
 | AES and CBC | `src/crypto.c` | S: FIPS 197, NIST SP 800-38A |
-| The RAR 1.5 to 2.0 ciphers (unpack versions below 29) are not supported | `src/rar4.c` | Decision; `rar202-comment-psw.rar` shows `SKIP` |
+| The cipher follows the unpack version: 13 is the RAR 1.3 cipher, 15 the RAR 1.5 cipher, 20 and 26 the RAR 2.0 cipher, 29 and later AES-128. Only AES files have a salt | `src/rar4.c` | A; the AES row is corpus |
+| RAR 1.3 cipher: 3 key bytes start at 0. For each password byte b: k0 += b, k1 ^= b, k2 += b, then k2 is turned left by 1 bit. For each data byte: k1 += k2, k0 += k1, and the reader subtracts k0 from the byte (the writer adds it) | `src/oldcrypt.c` | A; O: unrar 7.12 tests stored archives that `tests/make_rar13.c` encrypts (`tests/rar13.sh`) |
+| RAR 1.5 cipher: c is the CRC32 of the password, inverted. k0 = low 16 bits of c, k1 = high 16 bits, k2 = k3 = 0. For each password byte b: k2 ^= b ^ T[b], k3 += b + (T[b] >> 16), where T is the CRC32 table. For each data byte: k0 += 0x1234; v = T[(k0 & 0x1FE) >> 1]; k1 ^= v; k2 -= v >> 16; k0 ^= k2; k3 = ror16(ror16(k3, 1) ^ k1, 1); k0 ^= k3; the byte is XORed with the high byte of k0 (16-bit values) | `src/oldcrypt.c` | A; O: unrar 7.12 decrypts stored archives that rarkit encrypts (`tests/roundtrip.sh`, mode enc15s), also with a UTF-8 password |
+| 7-Zip 25.01 does not support the RAR 1.5 cipher ("Unsupported Method") | `tests/roundtrip.sh` | O |
+| The RAR 2.0 cipher (unpack versions 20 and 26) is not supported. Its 256-byte substitution table was not found in a published description that is not code | `src/oldcrypt.c` | Decision; `rar202-comment-psw.rar` shows `SKIP` |
 | 7-Zip 25.01 extracts rarkit archives made with `-p` and `-hp` in both formats, and detects a wrong password | `tests/roundtrip.sh` | O: modes enc5, enc5h, enc4, enc4h |
 | A RAR 4.x archive has no check value, so a wrong password gives bad data. rarkit reports a checksum or data error in an encrypted RAR 4.x file as a password error | `src/reader.c` | Decision |
 | A wrong password on an empty RAR 4.x file gives no error, because there is no data to check | `tests/corpus/expect.txt` | O: `rar3-comment-psw.rar` with `-pwrong` |

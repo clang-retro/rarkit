@@ -92,7 +92,14 @@ checked only by decrypting archives from the wild with a known password
 cryptography itself (SHA, HMAC, PBKDF2, AES) is written from the public
 standards. Encrypted archives that rarkit makes are checked with the
 rarkit reader and 7-Zip. unrar reads only the stored encrypted archive
-in `tests/roundtrip.sh` (mode enc4h), as the rules above permit.
+in `tests/roundtrip.sh` (modes enc4h and enc15s) and the stored RAR 1.3
+archives of `tests/rar13.sh`, as the rules above permit.
+
+The RAR 1.3 and RAR 1.5 ciphers are **A** facts. The RAR 2.0 cipher needs
+a 256-byte table. The project owner decided on 2026-12-26 that this
+table must come from a published paper or format description, not from
+code, and that the legal advice must include this source. No such
+source was found, so the RAR 2.0 cipher is not supported.
 
 ## Note about the AI assistant
 

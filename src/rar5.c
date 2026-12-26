@@ -607,5 +607,5 @@ static rk_status rar5_write_end(rk_writer *w)
 const rk_format_ops rk_rar5_ops = {
     RK_FORMAT_RAR5, "RAR 5.0", sig5, sizeof sig5,
     rar5_read_main, rar5_read_entry,
-    rar5_write_main, rar5_write_entry, rar5_write_end
+    rar5_write_main, rar5_write_entry, rar5_write_end, 0
 };

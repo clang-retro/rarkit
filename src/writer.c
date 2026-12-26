@@ -10,6 +10,7 @@
 #include "rarkit/checksum.h"
 
 #include "codec.h"
+#include "rarkit/rar4.h"
 #include "rarkit/rar5.h"
 #include "fileio.h"
 #include "format.h"
@@ -28,10 +29,12 @@ rk_status rk_writer_open(rk_writer *w, FILE *fp, rk_format format,
     w->start = rk_ftell(fp);
     if (format == RK_FORMAT_RAR5)
         w->ops = &rk_rar5_ops;
-    else if (format == RK_FORMAT_RAR4)
+    else if (format == RK_FORMAT_RAR4) {
         w->ops = &rk_rar4_ops;
-    else
+        w->version = RK4_UNP_VER_LZ29;
+    } else {
         return RK_E_ARG;
+    }
     return w->ops->write_main(w);
 }
 
@@ -54,6 +57,18 @@ rk_status rk_writer_set_solid(rk_writer *w, int solid)
     return w->ops->write_main(w);
 }
 
+rk_status rk_writer_set_version(rk_writer *w, unsigned version)
+{
+    if (w->format != RK_FORMAT_RAR4 || w->count > 0 ||
+        (version != RK4_UNP_VER_LZ29 && version != RK4_UNP_VER_LZ20 &&
+         version != RK4_UNP_VER_LZ15))
+        return RK_E_ARG;
+    if (w->password)
+        return RK_E_ARG;   /* the cipher follows the version: set it first */
+    w->version = version;
+    return RK_OK;
+}
+
 rk_status rk_writer_set_password(rk_writer *w, const char *password,
                                  int headers)
 {
@@ -64,6 +79,11 @@ rk_status rk_writer_set_password(rk_writer *w, const char *password,
 
     if (w->count > 0 || n == 0 || n > 4 * 127 || w->password)
         return RK_E_ARG;
+    /* Before RAR 2.9, the cipher follows the unpack version. These
+       ciphers cannot encrypt headers. */
+    if (w->format == RK_FORMAT_RAR4 && w->version != RK4_UNP_VER_LZ29 &&
+        (headers || w->version == RK4_UNP_VER_LZ20))
+        return RK_E_UNSUPPORTED;
     w->password = (char *)malloc(n + 1);
     w->keys = (rk_keycache *)calloc(1, sizeof *w->keys);
     if (!w->password || !w->keys)
@@ -73,6 +93,10 @@ rk_status rk_writer_set_password(rk_writer *w, const char *password,
     /* One salt for the archive, so that the slow keys are made once. */
     memset(c, 0, sizeof *c);
     c->method = w->format == RK_FORMAT_RAR5 ? RK_CRYPT_AES256 : RK_CRYPT_AES128;
+    if (w->format == RK_FORMAT_RAR4 && w->version == RK4_UNP_VER_LZ15) {
+        c->method = RK_CRYPT_RAR15;   /* no salt and no keys to make */
+        return RK_OK;
+    }
     c->kdf_count = w->format == RK_FORMAT_RAR5 ? RK_RAR5_KDF_DEFAULT : 0;
     if (rk_random(c->salt, c->method == RK_CRYPT_AES256 ? 16 : RK_RAR3_SALT_LEN))
         return RK_E_IO;
@@ -193,7 +217,11 @@ static rk_status next_volume(rk_writer *w)
 /* Return the codec that compresses the files of the archive. */
 static const rk_codec *pack_codec(const rk_writer *w)
 {
-    return w->format == RK_FORMAT_RAR5 ? &rk_codec_rar5 : &rk_codec_rar3;
+    if (w->format == RK_FORMAT_RAR5)
+        return &rk_codec_rar5;
+    if (w->version == RK4_UNP_VER_LZ15)
+        return &rk_codec_rar15;
+    return w->version == RK4_UNP_VER_LZ20 ? &rk_codec_rar2 : &rk_codec_rar3;
 }
 
 /* State for writing one data area and computing the checksums. */
@@ -205,7 +233,7 @@ typedef struct pack_ctx {
     uint32_t     part_crc;  /* CRC32 of the data in this part */
     rk_blake2sp  part_b2;   /* BLAKE2sp of the data in this part */
     rk_status    st;        /* error of a volume change */
-    rk_cbc      *cbc;       /* set for encrypted data */
+    rk_cipher   *cipher;    /* set for encrypted data */
     uint8_t      ebuf[ENC_BUF];  /* packed bytes not yet encrypted */
     size_t       elen;
     rk_source_fn source;
@@ -308,12 +336,12 @@ static int out_write(pack_ctx *p, const uint8_t *data, size_t len)
         uint64_t room = volume_room(p->w);
         size_t take;
         /*
-         * Each part of encrypted data holds whole AES blocks. unrar also
-         * reads parts of other sizes, but 7-Zip does not (see
+         * Each part of encrypted data holds whole cipher blocks. unrar
+         * also reads parts of other sizes, but 7-Zip does not (see
          * docs/format-sources.md).
          */
-        if (p->cbc)
-            room &= ~(uint64_t)15;
+        if (p->cipher)
+            room -= room % p->cipher->block;
         take = room < len ? (size_t)room : len;
         if (take == 0) {
             p->st = split_part(p);
@@ -340,8 +368,8 @@ static int out_write(pack_ctx *p, const uint8_t *data, size_t len)
 /* Encrypt the whole blocks in the buffer and write them. */
 static int pack_flush(pack_ctx *p)
 {
-    size_t n = p->elen & ~(size_t)15;
-    rk_aes_cbc_encrypt(&p->cbc->aes, p->cbc->iv, p->ebuf, n);
+    size_t n = p->elen - p->elen % p->cipher->block;
+    rk_cipher_encrypt(p->cipher, p->ebuf, n);
     if (out_write(p, p->ebuf, n))
         return -1;
     memmove(p->ebuf, p->ebuf + n, p->elen - n);
@@ -354,7 +382,7 @@ static int pack_write(void *ctx, const void *data, size_t len)
 {
     pack_ctx *p = (pack_ctx *)ctx;
     const uint8_t *d = (const uint8_t *)data;
-    if (!p->cbc)
+    if (!p->cipher)
         return out_write(p, d, len);
     while (len > 0) {
         size_t take = ENC_BUF - p->elen < len ? ENC_BUF - p->elen : len;
@@ -372,9 +400,9 @@ static int pack_write(void *ctx, const void *data, size_t len)
 static int pack_finish(pack_ctx *p)
 {
     size_t pad;
-    if (!p->cbc || p->elen == 0)
+    if (!p->cipher || p->elen == 0)
         return 0;
-    pad = (16 - p->elen % 16) % 16;
+    pad = (p->cipher->block - p->elen % p->cipher->block) % p->cipher->block;
     memset(p->ebuf + p->elen, 0, pad);
     p->elen += pad;
     return pack_flush(p);
@@ -396,20 +424,25 @@ static rk_status copy_data(rk_writer *w, rk_entry *e, long long head_pos,
     const rk_codec *codec = e->method ? pack_codec(w) : &rk_codec_store;
     rk_pack_args args;
     rk_keys k;
-    rk_cbc cbc;
+    rk_cipher cipher;
     rk_status st;
 
     if (!p)
         return RK_E_NOMEM;
+    memset(&k, 0, sizeof k);
     if (e->encrypted) {
-        st = rk_crypt_keys(w->keys, w->password, e->crypt.method,
-                           e->crypt.kdf_count, e->crypt.salt, &k);
+        st = RK_OK;
+        if (e->crypt.method == RK_CRYPT_AES256 ||
+            e->crypt.method == RK_CRYPT_AES128)
+            st = rk_crypt_keys(w->keys, w->password, e->crypt.method,
+                               e->crypt.kdf_count, e->crypt.salt, &k);
+        if (st == RK_OK)
+            st = rk_cipher_init(&cipher, &e->crypt, &k, w->password);
         if (st != RK_OK) {
             free(p);
             return st;
         }
-        rk_cbc_init(&cbc, &e->crypt, &k);
-        p->cbc = &cbc;
+        p->cipher = &cipher;
     }
     p->w = w;
     p->e = e;
@@ -452,6 +485,7 @@ static rk_status copy_data(rk_writer *w, rk_entry *e, long long head_pos,
         st = rewrite_header(p, 1);
     }
     memset(&k, 0, sizeof k);
+    memset(&cipher, 0, sizeof cipher);
     free(p);
     return st;
 }
@@ -482,13 +516,16 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
         e->unpacked_size = 0;
     e->packed_size = e->unpacked_size;
 
-    /* Encrypted files: AES blocks of 16 bytes, and a new IV for each. */
+    /* Encrypted files: AES blocks of 16 bytes, and a new IV for each.
+       The RAR 1.5 cipher is a stream of bytes. */
     if (w->password && !e->is_dir) {
         e->encrypted = 1;
         e->crypt = w->crypt;
         if (e->crypt.method == RK_CRYPT_AES256 && rk_random(e->crypt.iv, 16))
             return RK_E_IO;
-        e->packed_size = (e->unpacked_size + 15) & ~(uint64_t)15;
+        if (e->crypt.method == RK_CRYPT_AES256 ||
+            e->crypt.method == RK_CRYPT_AES128)
+            e->packed_size = (e->unpacked_size + 15) & ~(uint64_t)15;
     }
 
     /*
@@ -512,9 +549,13 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
             log = w->solid ? RK_RAR5_MAX_DICT_LOG
                            : rk_rar5_dict_log(e->unpacked_size,
                                               RK_RAR5_MAX_DICT_LOG);
-        else
-            log = w->solid ? RK_RAR3_MAX_DICT_LOG
-                           : rk_rar3_dict_log(e->unpacked_size);
+        else {
+            /* RAR 1.5 has a 64 KB dictionary: code 0. */
+            unsigned max = w->version == RK4_UNP_VER_LZ15 ? 0
+                         : w->version == RK4_UNP_VER_LZ20
+                         ? RK_RAR2_MAX_DICT_LOG : RK_RAR3_MAX_DICT_LOG;
+            log = w->solid ? max : rk_rar3_dict_log(e->unpacked_size, max);
+        }
         e->method = (unsigned)w->level;
         e->solid = w->solid && w->solid_started;
         e->priv = ((uint64_t)e->method << 7) | ((uint64_t)e->solid << 6) |

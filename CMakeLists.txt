@@ -23,6 +23,10 @@ add_library(rarkit
   src/crypto.c
   src/lzpack.c
   src/lzenc.c
+  src/oldcrypt.c
+  src/pack_rar15.c
+  src/pack_rar2.c
+  src/rar15_model.c
   src/pack_rar3.c
   src/pack_rar5.c
   src/x86filter.c
@@ -62,6 +66,13 @@ if(BUILD_TESTING)
       COMMAND ${SH_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/tests/unsafe.sh
               $<TARGET_FILE:rarkit-cli> $<TARGET_FILE:make_unsafe>
               ${CMAKE_CURRENT_BINARY_DIR}/unsafe)
+
+    add_executable(make_rar13 tests/make_rar13.c)
+    target_link_libraries(make_rar13 PRIVATE rarkit)
+    add_test(NAME rar13
+      COMMAND ${SH_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/tests/rar13.sh
+              $<TARGET_FILE:rarkit-cli> $<TARGET_FILE:make_rar13>
+              ${CMAKE_CURRENT_BINARY_DIR}/rar13)
   endif()
 endif()
 

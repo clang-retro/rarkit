@@ -33,6 +33,8 @@ enum { TOK_LIT, TOK_MATCH, TOK_REP, TOK_LAST, TOK_FILTER };
 /* One coded item. */
 typedef struct lztoken {
     uint8_t  kind;      /* TOK_* */
+    uint8_t  bonus;     /* repeats: the length that the decoder adds at
+                           this distance (see lzformat.rep_bonus) */
     uint32_t len;       /* match length, as the decoder copies it, or a
                            length that the format defines (filters) */
     uint32_t val;       /* literal byte, distance, repeat index, or a
@@ -83,6 +85,16 @@ typedef struct lzformat {
     /* Called before each token that the parse selects, with e->fpos at
        the start of the token. NULL if not used. */
     rk_status (*before_token)(lzenc *e, const lztoken *t);
+
+    /* Return the length that the decoder adds to a repeat at dist. The
+       shortest repeat is 2 plus this value, and its price is
+       e->rep_len_price[len - bonus]. NULL if repeats have no bonus. */
+    unsigned (*rep_bonus)(uint32_t dist);
+
+    /* Nonzero if each match puts its distance in front of the history
+       and the oldest one goes out (RAR 2.0). Zero if a repeat moves its
+       distance to the front (RAR 2.9 and RAR 5.0). */
+    int push_history;
 } lzformat;
 
 /* Search settings for one level. */
@@ -181,6 +193,46 @@ unsigned lz_len_slot(unsigned v, unsigned *nbits, unsigned *extra);
  * Returns the slot.
  */
 unsigned lz_dist_slot(uint32_t dist, unsigned *nbits, uint32_t *extra);
+
+/*
+ * Helpers for the RAR 2.0 and RAR 2.9 match codes. They have the same
+ * length slots, distance slots up to 1 MB, and short matches of length 2.
+ */
+
+/* Return the length that the decoder adds to a new match at dist. */
+static inline unsigned lz_rar_bonus(uint32_t dist)
+{
+    return (dist >= 0x2000) + (dist >= 0x40000);
+}
+
+/* Return the shortest new match at dist: 2 for near distances (short
+   match symbols), else 3 plus the bonus. */
+unsigned lz_rar_min_len(uint32_t dist);
+
+/* Return the price class of dist: 0 if short matches are allowed, then
+   1 plus the bonus. */
+unsigned lz_rar_dist_class(uint32_t dist);
+
+/*
+ * Split a distance into a slot and extra bits. Up to 0x20000 the slots
+ * are those of lz_dist_slot. Then 14 slots have 16 bits up to 1 MB, and
+ * 12 slots have 18 bits up to 4 MB (RAR 2.9 only).
+ */
+unsigned lz_rar_dist_slot(uint32_t dist, unsigned *nbits, uint32_t *extra);
+
+/* Return the short match slot (0 to 7) of a distance of 1 to 256. */
+unsigned lz_rar_short_slot(uint32_t dist);
+
+/*
+ * Fill e->rep_len_price and e->match_price from e->price, for formats
+ * that code a length as a slot of lz_len_slot and its extra bits. A
+ * repeat length starts at 2, a new length at 3 plus the bonus of its
+ * class (class 0 and 1 have no bonus).
+ *   e           - the encoder.
+ *   rep_first   - the first symbol of the repeat length table.
+ *   match_first - the first symbol of the length slots of new matches.
+ */
+void lz_rar_class_prices(lzenc *e, unsigned rep_first, unsigned match_first);
 
 /* Huffman tables of one block. */
 typedef struct lztables {

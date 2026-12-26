@@ -49,7 +49,6 @@
 #define SYM_SHORT0      263      /* 263 to 270: length 2, near distances */
 #define SYM_MATCH0      271      /* 271 and up: length slots */
 
-#define SHORT_MAX_DIST  256u     /* farthest match of length 2 */
 
 /* State of the module. It continues from file to file in a solid archive. */
 typedef struct rar3_pack {
@@ -58,54 +57,6 @@ typedef struct rar3_pack {
 } rar3_pack;
 
 /* ------------------------------------------------------ format: slots */
-
-/* Return the length that the decoder adds for a far distance. */
-static unsigned length_bonus(uint32_t dist)
-{
-    return (dist >= 0x2000) + (dist >= 0x40000);
-}
-
-/* Shortest new match: 2 for near distances (short symbols), else 3 plus
-   the bonus. */
-static unsigned r3_min_len(uint32_t dist)
-{
-    return dist <= SHORT_MAX_DIST ? 2 : 3 + length_bonus(dist);
-}
-
-/* Price classes: near (short symbols allowed), then one for each bonus. */
-static unsigned r3_dist_class(uint32_t dist)
-{
-    return dist <= SHORT_MAX_DIST ? 0 : 1 + length_bonus(dist);
-}
-
-/*
- * Split a distance into a slot and extra bits. Up to 0x20000 the slots
- * are those of lz_dist_slot. Then 14 slots have 16 bits, and 12 slots
- * have 18 bits, up to 4 MB.
- */
-static unsigned dist_slot3(uint32_t dist, unsigned *nbits, uint32_t *extra)
-{
-    uint32_t v = dist - 1;
-    if (v < 0x20000)
-        return lz_dist_slot(dist, nbits, extra);
-    if (v < 0x100000) {
-        *nbits = 16;
-        *extra = (v - 0x20000) & 0xFFFF;
-        return 34 + ((v - 0x20000) >> 16);
-    }
-    *nbits = 18;
-    *extra = (v - 0x100000) & 0x3FFFF;
-    return 48 + ((v - 0x100000) >> 18);
-}
-
-/* Return the short distance slot of a distance of 1 to 256. */
-static unsigned short_slot(uint32_t dist)
-{
-    unsigned s = 7;
-    while (rk_lz_sddecode[s] > dist - 1)
-        s--;
-    return s;
-}
 
 /* Set code lengths for the first block, before any tables are known. */
 static void r3_default_lens(uint8_t *lens)
@@ -126,20 +77,7 @@ static void r3_default_lens(uint8_t *lens)
 /* Fill the length price tables of the engine from the symbol prices. */
 static void r3_class_prices(lzenc *e)
 {
-    uint32_t *mp = e->match_price;
-    unsigned l, c, nb, ex;
-
-    for (l = 2; l <= MAX_LEN; l++) {
-        unsigned slot = lz_len_slot(l - 2, &nb, &ex);
-        e->rep_len_price[l] = e->price[T_REP + slot] + nb;
-    }
-    for (c = 0; c < 4; c++, mp += MAX_LEN + 1) {
-        unsigned bonus = c > 0 ? c - 1 : 0;
-        for (l = 3 + bonus; l <= MAX_LEN; l++) {
-            unsigned slot = lz_len_slot(l - 3 - bonus, &nb, &ex);
-            mp[l] = e->price[T_MAIN + SYM_MATCH0 + slot] + nb;
-        }
-    }
+    lz_rar_class_prices(e, T_REP, T_MAIN + SYM_MATCH0);
 }
 
 /* Return the bits of a distance after a length slot. */
@@ -147,7 +85,7 @@ static unsigned r3_dist_price(const lzenc *e, uint32_t dist)
 {
     unsigned nb;
     uint32_t ex;
-    unsigned slot = dist_slot3(dist, &nb, &ex);
+    unsigned slot = lz_rar_dist_slot(dist, &nb, &ex);
     unsigned bits = e->price[T_DIST + slot];
     if (nb >= 4)
         return bits + (nb - 4) + e->price[T_LOW + (ex & 15)];
@@ -157,7 +95,7 @@ static unsigned r3_dist_price(const lzenc *e, uint32_t dist)
 /* Return the bits of a match of length 2 at a near distance. */
 static unsigned r3_short_price(const lzenc *e, uint32_t dist)
 {
-    unsigned s = short_slot(dist);
+    unsigned s = lz_rar_short_slot(dist);
     return e->price[T_MAIN + SYM_SHORT0 + s] + rk_lz_sdbits[s];
 }
 
@@ -182,12 +120,12 @@ static void r3_count(const lztoken *tok, size_t n, uint32_t *freq)
             break;
         default:
             if (tk->len == 2) {
-                freq[T_MAIN + SYM_SHORT0 + short_slot(tk->val)]++;
+                freq[T_MAIN + SYM_SHORT0 + lz_rar_short_slot(tk->val)]++;
                 break;
             }
             freq[T_MAIN + SYM_MATCH0 +
-                 lz_len_slot(tk->len - 3 - length_bonus(tk->val), &nb, &ex)]++;
-            freq[T_DIST + dist_slot3(tk->val, &nb, &dex)]++;
+                 lz_len_slot(tk->len - 3 - lz_rar_bonus(tk->val), &nb, &ex)]++;
+            freq[T_DIST + lz_rar_dist_slot(tk->val, &nb, &dex)]++;
             if (nb >= 4)
                 freq[T_LOW + (dex & 15)]++;
             break;
@@ -220,17 +158,17 @@ static void r3_put_tokens(const lztoken *tok, size_t n, bitout *b,
         default:
             if (tk->len == 2) {
                 /* Short match: the slot gives the distance base. */
-                slot = short_slot(tk->val);
+                slot = lz_rar_short_slot(tk->val);
                 lz_put_sym(b, t, T_MAIN + SYM_SHORT0 + slot);
                 bo_put(b, tk->val - 1 - rk_lz_sddecode[slot],
                        rk_lz_sdbits[slot]);
                 break;
             }
             /* Length slot and bits, then distance slot and bits. */
-            slot = lz_len_slot(tk->len - 3 - length_bonus(tk->val), &nb, &ex);
+            slot = lz_len_slot(tk->len - 3 - lz_rar_bonus(tk->val), &nb, &ex);
             lz_put_sym(b, t, T_MAIN + SYM_MATCH0 + slot);
             bo_put(b, ex, nb);
-            slot = dist_slot3(tk->val, &nb, &dex);
+            slot = lz_rar_dist_slot(tk->val, &nb, &dex);
             lz_put_sym(b, t, T_DIST + slot);
             if (nb >= 4) {
                 bo_put(b, dex >> 4, nb - 4);
@@ -296,8 +234,8 @@ static rk_status r3_write_block(lzenc *e, size_t count, int last)
 static const lzformat rar3_format = {
     4, { T_MAIN, T_DIST, T_LOW, T_REP, TABLE3 },
     MAX_LEN, SYM_REPEAT_LAST, SYM_REP0,
-    r3_default_lens, r3_min_len, r3_dist_class, r3_class_prices,
-    r3_dist_price, r3_short_price, r3_count, r3_write_block, NULL
+    r3_default_lens, lz_rar_min_len, lz_rar_dist_class, r3_class_prices,
+    r3_dist_price, r3_short_price, r3_count, r3_write_block, NULL, NULL, 0
 };
 
 /* ---------------------------------------------------------------- pack */
@@ -311,11 +249,11 @@ static void rar3_pack_free(rar3_pack *p)
     }
 }
 
-unsigned rk_rar3_dict_log(uint64_t size)
+unsigned rk_rar3_dict_log(uint64_t size, unsigned max_log)
 {
     unsigned log = 0;
     /* Larger than the file, as WinRAR selects it (see format-sources). */
-    while (log < RK_RAR3_MAX_DICT_LOG && ((uint64_t)0x10000 << log) <= size)
+    while (log < max_log && ((uint64_t)0x10000 << log) <= size)
         log++;
     return log;
 }

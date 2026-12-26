@@ -495,7 +495,10 @@ static rk_status parse_file_header(rk_reader *r, long long data_pos,
          * name. Older versions use other ciphers.
          */
         unsigned salt_pos = name_pos + name_size;
-        e->crypt.method = RK_CRYPT_OLD;
+        e->crypt.method = e->version == 13 ? RK_CRYPT_RAR13
+                        : e->version == 15 ? RK_CRYPT_RAR15
+                        : e->version == 20 || e->version == 26 ? RK_CRYPT_RAR20
+                        : RK_CRYPT_OLD;
         if (e->version >= 29 && (flags & RK4_LHD_SALT) &&
             salt_pos + RK_RAR3_SALT_LEN <= size) {
             e->crypt.method = RK_CRYPT_AES128;
@@ -552,6 +555,109 @@ static rk_status rar4_read_entry(rk_reader *r, rk_entry *e)
         }
         free(h);
     }
+}
+
+/* ======================================================= RAR 1.3 reading */
+
+/*
+ * RAR 1.3 and 1.4 archives (signature "RE~^") have a shorter layout and no
+ * header checksums. Layout facts: source A, checked with unrar 7.12 on
+ * stored archives (see docs/format-sources.md, "RAR 1.3 and 1.4").
+ *
+ * Main header: the 4-byte signature, HeadSize (2 bytes, from the
+ * signature, with the comment), flags (1 byte).
+ * File header (21 bytes, then the name; HeadSize also counts a comment):
+ * PackSize 4, UnpSize 4, checksum 2, HeadSize 2, DOS time 4, attributes
+ * 1, flags 1, version 1 (2 = RAR 1.3), name size 1, method 1 (0 = store).
+ */
+static const unsigned char sig13[4] = { 0x52, 0x45, 0x7E, 0x5E };
+
+enum {
+    RK13_MAIN_SIZE  = 7,
+    RK13_FILE_SIZE  = 21,
+    RK13_MHD_VOLUME = 0x01,
+    RK13_MHD_SOLID  = 0x08,
+    RK13_LHD_SPLIT_BEFORE = 0x01,
+    RK13_LHD_SPLIT_AFTER  = 0x02,
+    RK13_LHD_PASSWORD     = 0x04,
+    RK13_ATTR_DIRECTORY   = 0x10
+};
+
+/* Read the main header after the signature. */
+static rk_status rar13_read_main(rk_reader *r)
+{
+    uint8_t h[RK13_MAIN_SIZE - 4];
+    unsigned size;
+
+    if (rk_fseek(r->fp, r->next_block, SEEK_SET) ||
+        fread(h, 1, sizeof h, r->fp) != sizeof h)
+        return RK_E_FORMAT;
+    size = get16(h);
+    if (size < RK13_MAIN_SIZE)
+        return RK_E_FORMAT;
+    r->archive_flags = h[2];
+    r->solid = (h[2] & RK13_MHD_SOLID) != 0;
+    r->volume = (h[2] & RK13_MHD_VOLUME) != 0;
+    r->new_naming = 0;
+    /* HeadSize counts from the signature; a comment is skipped. */
+    r->next_block += size - 4;
+    return RK_OK;
+}
+
+/* Read the next file header. There is no end block. */
+static rk_status rar13_read_entry(rk_reader *r, rk_entry *e)
+{
+    uint8_t h[RK13_FILE_SIZE + 255];
+    unsigned size, flags, name_size;
+    size_t got;
+
+    if (rk_fseek(r->fp, r->next_block, SEEK_SET))
+        return RK_E_IO;
+    got = fread(h, 1, RK13_FILE_SIZE, r->fp);
+    if (got == 0)
+        return RK_EOF;
+    if (got < RK13_FILE_SIZE)
+        return RK_E_FORMAT;
+    size = get16(h + 10);
+    name_size = h[19];
+    if (size < RK13_FILE_SIZE + name_size ||
+        fread(h + RK13_FILE_SIZE, 1, name_size, r->fp) != name_size)
+        return RK_E_FORMAT;
+
+    memset(e, 0, sizeof *e);
+    e->format = RK_FORMAT_RAR4;   /* the codecs of the RAR 4.x layout */
+    if (decode_name(h + RK13_FILE_SIZE, name_size, 0, RK4_HOST_MSDOS,
+                    e->name))
+        return RK_E_FORMAT;
+    flags = h[17];
+    e->packed_size = get32(h);
+    e->unpacked_size = get32(h + 4);
+    e->host_raw = RK4_HOST_MSDOS;
+    e->host_os = RK_HOST_WINDOWS;
+    e->has_sum16 = 1;
+    e->data_crc = get16(h + 8);
+    e->has_mtime = 1;
+    e->mtime = dos_to_unix(get32(h + 12));
+    e->attributes = h[16];
+    e->is_dir = (h[16] & RK13_ATTR_DIRECTORY) != 0;
+    e->version = h[18] == 2 ? 13 : 10;
+    e->method = h[20];
+    e->priv = h[20];
+    /* The files after the first one of a solid archive continue it. */
+    e->solid = r->solid && r->entries++ > 0;
+    e->encrypted = (flags & RK13_LHD_PASSWORD) != 0;
+    if (e->encrypted)
+        e->crypt.method = RK_CRYPT_RAR13;
+    e->split = ((flags & RK13_LHD_SPLIT_BEFORE) ? RK_SPLIT_BEFORE : 0) |
+               ((flags & RK13_LHD_SPLIT_AFTER) ? RK_SPLIT_AFTER : 0);
+    if (e->method == 0)
+        strcpy(e->method_text, "store");
+    else
+        sprintf(e->method_text, "m%u v%u", e->method, e->version);
+
+    e->data_offset = r->next_block + size;
+    r->next_block = e->data_offset + (long long)e->packed_size;
+    return RK_OK;
 }
 
 /* ============================================================= writing */
@@ -625,7 +731,9 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     int large = e->unpacked_size >
                 (e->method || e->encrypted ? 0xE0000000u : 0xFFFFFFFFu);
     size_t name_pos = RK4_FILE_SIZE + (large ? 8 : 0);
-    size_t size = name_pos + name_len + (e->encrypted ? RK_RAR3_SALT_LEN : 0);
+    /* Only the AES cipher of RAR 2.9 has a salt. */
+    int salt = e->encrypted && e->crypt.method == RK_CRYPT_AES128;
+    size_t size = name_pos + name_len + (salt ? RK_RAR3_SALT_LEN : 0);
     unsigned flags = RK4_HFL_LONG_BLOCK;
     uint8_t *h;
     rk_status st;
@@ -648,7 +756,7 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     if (e->split & RK_SPLIT_AFTER)
         flags |= RK4_LHD_SPLIT_AFTER;
     if (e->encrypted)
-        flags |= RK4_LHD_PASSWORD | RK4_LHD_SALT;
+        flags |= RK4_LHD_PASSWORD | (salt ? RK4_LHD_SALT : 0);
     if (large)
         flags |= RK4_LHD_LARGE;
     if (!is_ascii(e->name))
@@ -666,7 +774,9 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     rk_store_le32(h + 16, e->data_crc);
     rk_store_le32(h + 20, unix_to_dos(e->has_mtime ? e->mtime : 0));
     /* RAR 2.9 is also the version of the AES encryption. */
-    h[24] = e->method || e->encrypted ? RK4_UNP_VER_LZ29 : RK4_UNP_VER_WRITE;
+    h[24] = (uint8_t)(e->encrypted && salt ? RK4_UNP_VER_LZ29
+                      : e->method || e->encrypted ? w->version
+                      : RK4_UNP_VER_WRITE);
     h[25] = (uint8_t)(RK4_METHOD_STORE + e->method);
     put16(h + 26, (unsigned)name_len);
     rk_store_le32(h + 28, (uint32_t)e->attributes);
@@ -676,7 +786,7 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     }
     for (i = 0; i < name_len; i++)
         h[name_pos + i] = (uint8_t)(e->name[i] == '/' ? '\\' : e->name[i]);
-    if (e->encrypted)
+    if (salt)
         memcpy(h + name_pos + name_len, e->crypt.salt, RK_RAR3_SALT_LEN);
 
     put16(h, head_crc(h + 2, size - 2));
@@ -707,5 +817,12 @@ static rk_status rar4_write_end(rk_writer *w)
 const rk_format_ops rk_rar4_ops = {
     RK_FORMAT_RAR4, "RAR 4.x", sig4, sizeof sig4,
     rar4_read_main, rar4_read_entry,
-    rar4_write_main, rar4_write_entry, rar4_write_end
+    rar4_write_main, rar4_write_entry, rar4_write_end, 0
+};
+
+/* Read only: rarkit does not write the RAR 1.3 layout. */
+const rk_format_ops rk_rar13_ops = {
+    RK_FORMAT_RAR13, "RAR 1.3", sig13, sizeof sig13,
+    rar13_read_main, rar13_read_entry,
+    NULL, NULL, NULL, 1
 };

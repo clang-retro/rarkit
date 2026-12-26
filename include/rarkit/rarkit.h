@@ -20,6 +20,7 @@ extern "C" {
 
 /* Archive formats. */
 typedef enum rk_format {
+    RK_FORMAT_RAR13 = 3,  /* RAR 1.3 and 1.4 layout (read only) */
     RK_FORMAT_RAR4 = 4,   /* RAR 1.5 to 4.x layout */
     RK_FORMAT_RAR5 = 5    /* RAR 5.0 layout */
 } rk_format;
@@ -54,7 +55,10 @@ enum {
     RK_CRYPT_NONE   = 0,
     RK_CRYPT_AES256 = 1,   /* RAR 5.0 */
     RK_CRYPT_AES128 = 2,   /* RAR 3.x and 4.x */
-    RK_CRYPT_OLD    = 3    /* RAR 1.5 and 2.0 ciphers: not supported */
+    RK_CRYPT_OLD    = 3,   /* an unknown cipher: not supported */
+    RK_CRYPT_RAR13  = 4,   /* RAR 1.3 (unpack version 13) */
+    RK_CRYPT_RAR15  = 5,   /* RAR 1.5 (unpack version 15) */
+    RK_CRYPT_RAR20  = 6    /* RAR 2.0 (unpack versions 20 and 26) */
 };
 
 /* Bits of rk_entry.split. */
@@ -98,7 +102,8 @@ typedef struct rk_entry {
     char      method_text[16];   /* short text for listings, e.g. "m3" */
 
     int       has_crc;
-    uint32_t  data_crc;
+    uint32_t  data_crc;          /* CRC32, or the RAR 1.3 checksum */
+    int       has_sum16;         /* data_crc is the 16-bit RAR 1.3 checksum */
     int       has_blake2;
     uint8_t   blake2[32];
 
@@ -136,6 +141,7 @@ typedef struct rk_reader {
     const struct rk_codec       *state_codec;
     void                        *codec_state;
     rk_entry                    *skipped;   /* last entry, not yet unpacked */
+    unsigned long                entries;   /* entries read (RAR 1.3 solid) */
 
     /* Encryption (internal). */
     char                        *password;  /* NULL if none was given */
@@ -254,6 +260,8 @@ typedef struct rk_writer {
     rk_hash                      hash;
     int                          level;   /* 0: store; 1 to 5: compress */
     int                          solid;   /* one dictionary for all files */
+    unsigned                     version; /* RAR 4.x: unpack version of
+                                             compressed files (15, 20, 29) */
 
     /* Internal. */
     long long                    start;   /* position of the signature */
@@ -287,7 +295,7 @@ rk_status rk_writer_open(rk_writer *w, FILE *fp, rk_format format,
  *   level - 0 stores the data. 1 (fastest) to 5 (smallest) compress it.
  * Returns RK_OK, or RK_E_ARG if the level is not 0 to 5. A new writer
  * stores the data. RAR 5.0 archives use the RAR 5.0 algorithm, RAR 4.x
- * archives use the RAR 2.9 algorithm.
+ * archives use the algorithm that rk_writer_set_version selects.
  */
 rk_status rk_writer_set_level(rk_writer *w, int level);
 
@@ -301,6 +309,19 @@ rk_status rk_writer_set_level(rk_writer *w, int level);
  * Returns RK_OK, RK_E_ARG if entries were added, or RK_E_IO.
  */
 rk_status rk_writer_set_solid(rk_writer *w, int solid);
+
+/*
+ * Select the algorithm of compressed files in a RAR 4.x archive, by its
+ * unpack version. Call it before the first rk_writer_add.
+ *   w       - the writer.
+ *   version - 29: the RAR 2.9 algorithm, for RAR 3.x and later (the
+ *             default). 20: the RAR 2.0 algorithm, for RAR 2.x and later.
+ *             15: the RAR 1.5 algorithm, for RAR 1.5 and later.
+ * Returns RK_OK, RK_E_ARG if the format is not RAR 4.x, the version is
+ * not known or entries were added, or RK_E_UNSUPPORTED if the archive
+ * has a password (rarkit encrypts only with the RAR 2.9 cipher).
+ */
+rk_status rk_writer_set_version(rk_writer *w, unsigned version);
 
 /*
  * Encrypt the data of the files that are added next, and optionally all

@@ -123,8 +123,30 @@ void rk_rar3_pack_free(void *state);
 
 /*
  * Return the smallest dictionary size code (dictionary = 64 KB << code)
- * that is larger than a file of the given size, but not more than 4 MB.
+ * that is larger than a file of the given size, but not more than
+ * 64 KB << max_log.
  */
-unsigned rk_rar3_dict_log(uint64_t size);
+unsigned rk_rar3_dict_log(uint64_t size, unsigned max_log);
+
+/*
+ * Pack with the RAR 2.0 LZ algorithm, unpack version 20 (pack_rar2.c).
+ * The dictionary is 64 KB << a->dict_log. Returns as rk_rar5_pack.
+ */
+rk_status rk_rar2_pack(rk_pack_args *a);
+
+/* Free a RAR 2.0 encoder state that rk_rar2_pack kept. */
+void rk_rar2_pack_free(void *state);
+
+/* Largest dictionary of the RAR 2.0 encoder: 64 KB << 4 = 1 MB. */
+#define RK_RAR2_MAX_DICT_LOG 4u
+
+/*
+ * Pack with the RAR 1.5 algorithm, unpack version 15 (pack_rar15.c).
+ * The dictionary is always 64 KB. Returns as rk_rar5_pack.
+ */
+rk_status rk_rar15_pack(rk_pack_args *a);
+
+/* Free a RAR 1.5 encoder state that rk_rar15_pack kept. */
+void rk_rar15_pack_free(void *state);
 
 #endif

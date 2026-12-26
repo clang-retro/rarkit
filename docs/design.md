@@ -27,6 +27,8 @@
 - `codec.c`: the codec table and the store codec.
 - `codec_rar5.c`: RAR 5.0 decompression.
 - `codec_rar15.c`: RAR 1.5 decompression.
+- `rar15_model.c`: the adaptive model of RAR 1.5, which the decoder and
+  the encoder share.
 - `codec_rar2.c`: RAR 2.0 decompression, with the audio predictor.
 - `codec_rar3.c`: RAR 2.9 decompression (RAR 3.x and 4.x archives).
 - `rar_lz.h`: the length tables that the RAR 2.0 and 2.9 decoders share.
@@ -82,11 +84,22 @@ The window is the dictionary size, but smaller for a small file in an
 archive that is not solid. A big file gets at least 8 MB, so that a
 4 MB filter range fits. Each buffer comes from `malloc`.
 
+### RAR 1.3 archives
+
+RAR 1.3 and 1.4 archives have their own layout (signature `RE~^`), in
+`src/rar4.c` beside the RAR 4.x module (`rk_rar13_ops`). Its entries
+look like RAR 4.x entries to the rest of the library. The checksum is a
+16-bit sum, so `rk_entry.has_sum16` tells the reader to use `rk_sum16`
+in place of CRC32. The reader looks for this signature only at the start
+of the file (`at_start_only`), because the 4 bytes can occur in other
+data.
+
 ### RAR 1.5 and 2.0 decoders
 
 `codec_rar15.c` has no stored tables. Fixed prefix codes give positions
 in adaptive lists of bytes and distances; each use moves an entry nearer
-to the front. A coded flags byte says if the next items are literals,
+to the front. The lists, the averages and their changes are in
+`rar15_model.c`, so that the encoder changes them in the same way. A coded flags byte says if the next items are literals,
 short matches or long matches. Running averages select the code tables.
 
 `codec_rar2.c` reads Huffman tables for each block, as RAR 2.9 does. An
@@ -118,8 +131,8 @@ read and written with `memcpy`, so the layout is the same on each host.
 
 ### Encoders
 
-The RAR 2.9 and RAR 5.0 formats code the same items, so one engine
-(`lzenc.c`) does the work for both. A format module gives an
+The RAR 2.0, RAR 2.9 and RAR 5.0 formats code the same items, so one
+engine (`lzenc.c`) does the work for all three. A format module gives an
 `lzformat`: the table layout, the symbol prices and the functions that
 count and write the tokens of a block.
 
@@ -127,6 +140,29 @@ count and write the tokens of a block.
 |--------|----------------------|--------------|
 | `pack_rar5.c` | `codec_rar5.c` | block headers with sizes, the x86 filter |
 | `pack_rar3.c` | `codec_rar3.c` | one bit stream for each file, length-2 matches with their own symbols, table lengths as changes to the old tables |
+| `pack_rar2.c` | `codec_rar2.c` | blocks not aligned to bytes, symbol 269 before new tables, a longer repeat at far distances, each match into the distance ring |
+
+Two `lzformat` fields hold the RAR 2.0 parts in the engine:
+`rep_bonus` gives the length that the decoder adds to a repeat, and
+`push_history` puts each repeat into the ring as a new distance. The
+helpers for the RAR length slots, distance slots and short matches are
+in `lzenc.c`, for `pack_rar2.c` and `pack_rar3.c`.
+
+RAR 1.5 has no tables, so it does not use the engine.
+`pack_rar15.c` keeps the decoder model of `rar15_model.c` and changes it
+after each item, as the decoder does. To write a byte or a distance, it
+finds the place in the model list and writes the fixed code of the
+place. A flags byte comes before its items, so the encoder keeps the
+bits of up to 8 items until the flags byte is complete. The parse is
+greedy (level 1) or lazy (levels 2 to 5), with the exact bit cost of
+each choice in the current model. The match finder is `lzmf` with hash
+chains and a 64 KB dictionary.
+
+For RAR 4.x archives, `rk_writer_set_version` selects the algorithm:
+29 (default), 20 or 15. The writer then writes this unpack version, and
+the largest dictionary of the algorithm (4 MB, 1 MB or 64 KB). rarkit
+encrypts only with the RAR 2.9 cipher, so versions 20 and 15 cannot have
+a password.
 
 The level selects the search and the parse:
 
@@ -295,8 +331,17 @@ tables. `src/rarcrypt.c` makes the RAR keys from a password:
 |--------|--------------|--------|
 | RAR 5.0 | PBKDF2-HMAC-SHA256, 2^15 iterations when rarkit writes (the archive gives the count when rarkit reads, at most 2^24) | AES-256 CBC |
 | RAR 4.x (unpack version 29) | 2^18 rounds of SHA-1 over the UTF-16 password and the salt | AES-128 CBC |
+| RAR 1.5 to 2.0 (unpack version 15) | CRC32 of the password, then the CRC32 table | Byte stream cipher (`src/oldcrypt.c`) |
+| RAR 1.3 and 1.4 | Sums of the password bytes | Byte stream cipher (`src/oldcrypt.c`) |
 
-The key function is slow on purpose. The reader and the writer keep
+`src/rarcrypt.h` has one cipher type, `rk_cipher`, for all methods.
+The reader and the writer call `rk_cipher_decrypt` and
+`rk_cipher_encrypt` and do not know the method. The AES methods work in
+blocks of 16 bytes; the old ciphers work on single bytes, so the packed
+size has no padding. The old ciphers are weak and are only for old
+readers.
+
+The AES key function is slow on purpose. The reader and the writer keep
 the last keys, so an archive with one salt makes the keys one time.
 
 Reading: the format modules decrypt headers in `read_block` (RAR 5.0)
@@ -340,13 +385,14 @@ fields have a fixed size. Thus the output must be seekable.
 
 | Test | What it checks |
 |------|----------------|
-| `units` | vint encoding (also with extra width), CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces, Huffman code lengths at the 15-bit limit, volume names, the RAR 5.0 and RAR 2.9 encoders at each level (1 byte, zeros, mixed repeats up to 1.2 MB back, x86 calls) with their decoders, and three solid files for each (a repeated file must pack to less than 32 bytes). Published test vectors for SHA-1, SHA-256, HMAC, PBKDF2 and AES, and the RAR 5.0 and RAR 4.x keys. |
-| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, text, empty directory), archives it as RAR 5.0 stored, compressed with `-m1`, `-m3`, solid `-m4` and `-m5` (with BLAKE2sp), and as RAR 4.x stored, `-m3` and solid `-m5`, encrypted: RAR 5.0 `-p`, RAR 5.0 solid `-hp`, RAR 4.x `-p` and RAR 4.x stored `-hp`, and as volumes of 64 KB: RAR 5.0 `-m3`, RAR 5.0 solid `-hp`, RAR 4.x stored, RAR 4.x `-m3 -p`. It extracts each archive with rarkit and with each installed outside reader: bsdtar; 7z if it has the RAR codec; unrar for stored archives only. bsdtar does not read the solid RAR 4.x archive or the encrypted archives. Each result must be equal to the source. A wrong password must give exit code 11. Each volume set must have 3 or more volumes, and a missing last volume must give exit code 2. A changed data byte must give exit code 3 (or 2 in compressed data, or 11 in encrypted data). |
+| `units` | vint encoding (also with extra width), CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces, Huffman code lengths at the 15-bit limit, volume names, the RAR 5.0, RAR 2.9, RAR 2.0 and RAR 1.5 encoders at each level (1 byte, zeros, mixed repeats up to 1.2 MB back, x86 calls) with their decoders, and three solid files for each (a repeated file must pack to less than 32 bytes). Published test vectors for SHA-1, SHA-256, HMAC, PBKDF2 and AES, and the RAR 5.0 and RAR 4.x keys. |
+| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, text, empty directory), archives it as RAR 5.0 stored, compressed with `-m1`, `-m3`, solid `-m4` and `-m5` (with BLAKE2sp), and as RAR 4.x stored, `-m3` and solid `-m5`, with the RAR 2.0 (`-2`) and RAR 1.5 (`-15`) algorithms at `-m3` and solid `-m5`, encrypted: RAR 5.0 `-p`, RAR 5.0 solid `-hp`, RAR 4.x `-p` and RAR 4.x stored `-hp`, and as volumes of 64 KB: RAR 5.0 `-m3`, RAR 5.0 solid `-hp`, RAR 4.x stored, RAR 4.x `-m3 -p`. It extracts each archive with rarkit and with each installed outside reader: bsdtar; 7z if it has the RAR codec; unrar for stored archives only. bsdtar does not read the solid RAR 4.x archive, the RAR 2.0 and RAR 1.5 archives or the encrypted archives. Each result must be equal to the source. A wrong password must give exit code 11. Each volume set must have 3 or more volumes, and a missing last volume must give exit code 2. A changed data byte must give exit code 3 (or 2 in compressed data, or 11 in encrypted data). |
 | `unsafe-names` | Names with `..`, a leading `/` or empty parts are not extracted. |
+| `rar13` | `tests/make_rar13.c` writes RAR 1.3 archives: stored, with a comment, encrypted, compressed and solid, and one with a changed byte. rarkit must test them, need the password and find the changed byte. unrar, if installed, must test the stored archives. |
 | `wild` (not in CI) | `tests/wild/run.sh build/rarkit` downloads 12 archives from 1990s file archives (SAC, CD-ROM collections at textfiles.com), checks their SHA-256 and runs `rarkit t`. The archives are not in the repository because their licenses do not let us copy them. |
 | `corpus` | `rarkit t` on 86 archives from the libarchive and rarfile test data, made by RAR. Each gives its expected exit code, also with the correct and a wrong password for the encrypted archives. Some archives are damaged on purpose. |
 
-The RAR 5.0 reader was tested with 4,500 changed archives, the RAR 4.x reader with 3,000, and the volume reader with 300 changed volume sets (both formats, stored and compressed), under
+The RAR 5.0 reader was tested with 4,500 changed archives, the RAR 4.x reader with 3,000, the RAR 1.3 reader with 400, the RAR 2.0 and 1.5 decoders and the RAR 1.5 cipher with 450, and the volume reader with 300 changed volume sets (both formats, stored and compressed), under
 AddressSanitizer and UndefinedBehaviorSanitizer, with and without
 correct header CRC32 values. There were no faults.
 
@@ -377,6 +423,25 @@ portable C code. A later change can hash the 8 leaves with SIMD.
 
 The RAR 2.0 decoder tests a 4 MB archive in 61 ms. The RAR 1.5 decoder
 unpacks about 43 MB/s (2 MB of OS/2 programs).
+
+The older algorithms, on C source (921 KB: three copies of the rarkit
+sources, so that far matches are useful):
+
+| Command | Size | Time |
+|---------|------|------|
+| `rarkit a -15 -m3` | 223,282 | 0.10 s |
+| `rarkit a -15 -m5` | 219,931 | 0.17 s |
+| `rarkit a -2 -m1` | 81,043 | 0.03 s |
+| `rarkit a -2 -m3` | 70,468 | 0.13 s |
+| `rarkit a -2 -m5` | 68,710 | 0.27 s |
+| `rarkit a -4 -m3` (RAR 2.9) | 70,459 | 0.09 s |
+
+RAR 1.5 is larger because its 64 KB dictionary does not reach the
+copies. For the files of the three RAR 1.5 archives from the wild in
+`tests/wild/archives.txt` (5 MB of OS/2 BBS files), `rarkit a -15 -m5`
+is between 0.5% smaller and 0.8% larger than the original archives.
+RAR 2.0 is the same size as RAR 2.9 here, because the rarkit RAR 2.9
+encoder writes no PPM blocks and no filters.
 
 The RAR 2.9 decoder unpacks a 230 MB text file (LZ and PPM blocks) in
 1.0 s, and 1 MB of random data in PPM blocks in 24 ms (about 45 MB/s;
