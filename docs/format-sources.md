@@ -74,6 +74,15 @@ which is not clean-room. Each was checked by decoding the archives in
 | Delta, E8/E8E9 (file size constant 0x1000000) and ARM (BL, 0xEB) filter rules | `apply_filter` |
 | Dictionary size = 128 KB << bits 10-14 of the compression information; version 1 adds (size / 32) * bits 15-19; bit 20 means version 0 data. Source: T, not A | `dict_size`, `state_for_entry` |
 
+The encoder (`src/pack_rar5.c`) writes the same stream, so it uses the
+facts above. It also uses these facts:
+
+| Fact | Code | Source |
+|------|------|--------|
+| Compression information of a written file: bits 0-5 version 0, bits 7-9 method 1 to 5, bits 10-14 dictionary size | `src/writer.c` | T: technote, file header |
+| A vint can have extra groups: 0x80 bytes and a last 0x00 byte give the same value. bsdtar and rarkit read such a data size field | `rk_put_vint_width` | O: bsdtar on rarkit archives, `tests/roundtrip.sh` |
+| A block can end in the middle of a file and the next block can start with new tables; bsdtar reads the blocks that rarkit writes | `flush_block` | O: bsdtar on rarkit archives |
+
 ## RAR 1.5 compression (source A)
 
 Unpack version 15. These facts come from the AI assistant's own

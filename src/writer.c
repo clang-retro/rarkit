@@ -1,7 +1,7 @@
 /*
  * rarkit - archive writer: the parts that are the same for each format.
  *
- * The writer stores file data without compression.
+ * The writer stores file data, or compresses it with the RAR 5.0 codec.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -9,6 +9,7 @@
 #include "rarkit/checksum.h"
 
 #include "codec.h"
+#include "rarkit/rar5.h"
 #include "fileio.h"
 #include "format.h"
 
@@ -29,6 +30,16 @@ rk_status rk_writer_open(rk_writer *w, FILE *fp, rk_format format,
     else
         return RK_E_ARG;
     return w->ops->write_main(w);
+}
+
+rk_status rk_writer_set_level(rk_writer *w, int level)
+{
+    if (level < 0 || level > 5)
+        return RK_E_ARG;
+    if (level > 0 && w->format != RK_FORMAT_RAR5)
+        return RK_E_UNSUPPORTED;
+    w->level = level;
+    return RK_OK;
 }
 
 /* State for writing one data area and computing the checksums. */
@@ -72,6 +83,8 @@ static rk_status copy_data(rk_writer *w, rk_entry *e,
                            rk_source_fn source, void *ctx)
 {
     pack_ctx *p = (pack_ctx *)calloc(1, sizeof *p);
+    const rk_codec *codec = e->method ? &rk_codec_rar5 : &rk_codec_store;
+    rk_pack_args args;
     rk_status st;
 
     if (!p)
@@ -83,8 +96,16 @@ static rk_status copy_data(rk_writer *w, rk_entry *e,
     if (p->use_blake2)
         rk_blake2sp_init(&p->b2);
 
-    st = rk_codec_store.pack(pack_source, p, e->unpacked_size, pack_write,
-                             p, &e->packed_size);
+    memset(&args, 0, sizeof args);
+    args.in = pack_source;
+    args.in_ctx = p;
+    args.unpacked = e->unpacked_size;
+    args.out = pack_write;
+    args.out_ctx = p;
+    args.level = (int)e->method;
+    args.dict_log = (unsigned)RK_COMP_DICTLOG(e->priv);
+    st = codec->pack(&args);
+    e->packed_size = args.packed;
     if (st == RK_OK) {
         e->data_crc = p->crc;
         if (p->use_blake2)
@@ -105,6 +126,9 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
 
     e->format = w->format;
     e->method = 0;
+    e->priv = 0;
+    e->solid = 0;
+    e->version = 0;
     e->encrypted = 0;
     e->split = 0;
     e->redir_type = 0;
@@ -115,6 +139,18 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
     if (e->is_dir)
         e->unpacked_size = 0;
     e->packed_size = e->unpacked_size;
+
+    /*
+     * Compressed files: method = level, version 0, and the smallest
+     * dictionary that holds the file. Empty files are stored.
+     */
+    if (w->level > 0 && !e->is_dir && e->unpacked_size > 0) {
+        e->method = (unsigned)w->level;
+        e->priv = ((uint64_t)e->method << 7) |
+                  ((uint64_t)rk_rar5_dict_log(e->unpacked_size,
+                                                     RK_RAR5_MAX_DICT_LOG) << 10);
+        e->packed_size = 0;
+    }
 
     head_pos = rk_ftell(w->fp);
     st = w->ops->write_entry(w, e);

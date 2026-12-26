@@ -57,19 +57,23 @@ static rk_status store_unpack(const rk_unpack_args *a)
 }
 
 /* Store codec: copy the source to the archive without change. */
-static rk_status store_pack(rk_source_fn in, void *in_ctx, uint64_t unpacked,
-                            rk_write_fn out, void *out_ctx, uint64_t *packed)
+static rk_status store_pack(rk_pack_args *a)
 {
-    rk_status st = copy_exact((rk_read_fn)in, in_ctx, unpacked, out, out_ctx);
-    if (st == RK_OK) {
-        /* The source must end where the size says. */
-        unsigned char extra;
-        long more = in(in_ctx, &extra, 1);
-        if (more != 0)
-            st = more < 0 ? RK_E_IO : RK_E_FORMAT;
-    }
-    *packed = unpacked;
+    rk_status st = copy_exact((rk_read_fn)a->in, a->in_ctx, a->unpacked,
+                              a->out, a->out_ctx);
+    if (st == RK_OK)
+        st = rk_source_at_end(a->in, a->in_ctx);
+    a->packed = a->unpacked;
     return st;
+}
+
+rk_status rk_source_at_end(rk_source_fn in, void *in_ctx)
+{
+    unsigned char extra;
+    long more = in(in_ctx, &extra, 1);
+    if (more == 0)
+        return RK_OK;
+    return more < 0 ? RK_E_IO : RK_E_FORMAT;
 }
 
 const rk_codec rk_codec_store = {

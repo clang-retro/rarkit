@@ -157,6 +157,7 @@ typedef struct rk_writer {
     rk_format                    format;
     const struct rk_format_ops  *ops;
     rk_hash                      hash;
+    int                          level;   /* 0: store; 1 to 5: compress */
 } rk_writer;
 
 /*
@@ -170,12 +171,22 @@ typedef struct rk_writer {
 rk_status rk_writer_open(rk_writer *w, FILE *fp, rk_format format,
                          rk_hash hash);
 
+/*
+ * Set the compression level for the entries that are added next.
+ *   w     - the writer.
+ *   level - 0 stores the data. 1 (fastest) to 5 (smallest) compress it.
+ * Returns RK_OK, RK_E_ARG if the level is not 0 to 5, or
+ * RK_E_UNSUPPORTED if the format cannot be compressed by rarkit (only
+ * RAR 5.0 can). A new writer stores the data.
+ */
+rk_status rk_writer_set_level(rk_writer *w, int level);
+
 /* A source that gives file data. Returns bytes read, 0 at end, -1 on error. */
 typedef long (*rk_source_fn)(void *ctx, void *buf, size_t len);
 
 /*
- * Add one entry. File data comes from the source and is stored without
- * compression.
+ * Add one entry. File data comes from the source and is stored or
+ * compressed, as rk_writer_set_level sets.
  *   w      - the writer.
  *   e      - the entry. Set the fields marked "in". The other fields are
  *            set by this function.

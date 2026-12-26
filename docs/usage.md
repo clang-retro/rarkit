@@ -4,7 +4,7 @@
 
 | Command | Action |
 |---------|--------|
-| `rarkit a [-4] [-b] archive.rar path...` | Make a new archive. Directories are added with their contents. |
+| `rarkit a [-4] [-b] [-mN] archive.rar path...` | Make a new archive. Directories are added with their contents. |
 | `rarkit l archive.rar` | List the files. Times are UTC. |
 | `rarkit t archive.rar` | Read each file and compare its checksum. |
 | `rarkit x [-y] archive.rar [dir]` | Extract the files into `dir` (default: the current directory). |
@@ -18,6 +18,10 @@ Options:
   RAR 5.0 format. Use `-4` for old tools, for example unrar 2.x on MS-DOS.
 - `-b`: store a BLAKE2sp checksum for each file. Without `-b`, rarkit
   stores a CRC32 checksum. The RAR 4.x format can only store CRC32.
+- `-mN`: compression level, 0 to 5. `-m0` stores the files. `-m1` is the
+  fastest and `-m5` gives the smallest archive. Without `-m`, rarkit
+  uses `-m3` for RAR 5.0 and stores the files for RAR 4.x. RAR 4.x
+  archives can only be stored.
 - `-y`: replace files that exist. Without `-y`, rarkit does not change
   files that exist.
 
@@ -46,7 +50,12 @@ rarkit does not extract links. It shows `SKIP` for each link.
 
 ## Limits
 
-- rarkit stores files without compression when it makes an archive.
+- rarkit compresses only RAR 5.0 archives. It uses a dictionary of
+  4 MB or less (the smallest size that holds the file), so that the
+  archive is easy to extract on small systems.
+- rarkit does not make solid archives, and it does not use filters.
+- Empty files are stored. Data that does not compress (for example
+  data that is already compressed) becomes about 0.1% larger.
 - rarkit extracts files that RAR 1.5 and later compressed (unpack
   versions 15, 20, 26, 29, 36 and 50). `l` shows the version, for
   example `m3 v29`.
