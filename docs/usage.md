@@ -4,7 +4,7 @@
 
 | Command | Action |
 |---------|--------|
-| `rarkit a [-4] [-b] [-mN] archive.rar path...` | Make a new archive. Directories are added with their contents. |
+| `rarkit a [-4] [-b] [-mN] [-s] archive.rar path...` | Make a new archive. Directories are added with their contents. |
 | `rarkit l archive.rar` | List the files. Times are UTC. |
 | `rarkit t archive.rar` | Read each file and compare its checksum. |
 | `rarkit x [-y] archive.rar [dir]` | Extract the files into `dir` (default: the current directory). |
@@ -22,6 +22,10 @@ Options:
   fastest and `-m5` gives the smallest archive. Without `-m`, rarkit
   uses `-m3` for RAR 5.0 and stores the files for RAR 4.x. RAR 4.x
   archives can only be stored.
+- `-s`: make a solid archive. All files share one dictionary, so many
+  similar files (for example source code) give a much smaller archive.
+  To extract one file, a reader must decompress the files before it.
+  Needs RAR 5.0 and a level of 1 to 5.
 - `-y`: replace files that exist. Without `-y`, rarkit does not change
   files that exist.
 
@@ -53,7 +57,8 @@ rarkit does not extract links. It shows `SKIP` for each link.
 - rarkit compresses only RAR 5.0 archives. It uses a dictionary of
   4 MB or less (the smallest size that holds the file), so that the
   archive is easy to extract on small systems.
-- rarkit does not make solid archives, and it does not use filters.
+- rarkit does not use filters when it compresses.
+- In a solid archive, all files use a 4 MB dictionary.
 - Empty files are stored. Data that does not compress (for example
   data that is already compressed) becomes about 0.1% larger.
 - rarkit extracts files that RAR 1.5 and later compressed (unpack

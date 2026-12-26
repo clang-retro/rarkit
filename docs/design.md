@@ -156,6 +156,22 @@ Parts:
   with extra zero vint groups, so the header has the same length when
   it is written again.
 
+### Solid writing
+
+With `rk_writer_set_solid`, the writer keeps one encoder state for all
+files (`rk_pack_args.state`). The next file continues the match finder
+buffer, the distance history and the prices, as the decoder keeps them.
+The main header gets the solid flag. Each entry after the first file,
+also an empty file or a directory, gets the method and the solid flag in
+its compression information. The first file has no solid flag. All
+files use the largest dictionary (4 MB), because the dictionary of a
+solid stream cannot grow.
+
+On the C files of `src/` (22 files, 196 KB), `-m4 -s` gives 44,833
+bytes and `-m4` without `-s` gives 57,297 bytes (22% smaller). On the
+Linux kernel headers (`/usr/include/linux`, 4.9 MB, 760 files), `-m4 -s`
+gives 1.12 MB and `-m4` gives 1.51 MB.
+
 ### How the writer gets the checksums
 
 The checksum of a file is known only after the file is read. The writer
@@ -179,8 +195,8 @@ fields have a fixed size. Thus the output must be seekable.
 
 | Test | What it checks |
 |------|----------------|
-| `units` | vint encoding (also with extra width), CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces, Huffman code lengths at the 15-bit limit, and the RAR 5.0 encoder at each level (1 byte, zeros, mixed repeats) with the decoder. |
-| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, text, empty directory), archives it as RAR 5.0 stored, compressed with `-m1`, `-m3` and `-m5` (with BLAKE2sp), and as RAR 4.x. It extracts each archive with rarkit and with each installed outside reader: bsdtar; 7z if it has the RAR codec; unrar for stored archives only. Each result must be equal to the source. A changed data byte must give exit code 3 (or 2 in compressed data). |
+| `units` | vint encoding (also with extra width), CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces, Huffman code lengths at the 15-bit limit, the RAR 5.0 encoder at each level (1 byte, zeros, mixed repeats) with the decoder, and three solid files (a repeated file must pack to less than 32 bytes). |
+| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, text, empty directory), archives it as RAR 5.0 stored, compressed with `-m1`, `-m3`, solid `-m4` and `-m5` (with BLAKE2sp), and as RAR 4.x. It extracts each archive with rarkit and with each installed outside reader: bsdtar; 7z if it has the RAR codec; unrar for stored archives only. Each result must be equal to the source. A changed data byte must give exit code 3 (or 2 in compressed data). |
 | `unsafe-names` | Names with `..`, a leading `/` or empty parts are not extracted. |
 | `wild` (not in CI) | `tests/wild/run.sh build/rarkit` downloads 12 archives from 1990s file archives (SAC, CD-ROM collections at textfiles.com), checks their SHA-256 and runs `rarkit t`. The archives are not in the repository because their licenses do not let us copy them. |
 | `corpus` | `rarkit t` on 71 archives from the libarchive and rarfile test data, made by RAR. Each gives its expected exit code. Some archives are damaged on purpose. |

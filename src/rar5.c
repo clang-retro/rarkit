@@ -371,7 +371,8 @@ static rk_status rar5_write_main(rk_writer *w)
 {
     rk_status st = rk_write_all(w->fp, sig5, sizeof sig5);
     if (st == RK_OK)
-        st = write_simple(w->fp, RK_HEAD_MAIN, 0);  /* archive flags */
+        st = write_simple(w->fp, RK_HEAD_MAIN,      /* archive flags */
+                          w->solid ? RK_MHFL_SOLID : 0);
     return st;
 }
 

@@ -495,7 +495,9 @@ static rk_status rar5_unpack(const rk_unpack_args *a)
     }
     bi_init(&b, a->in, a->in_ctx);
     s->next_block = 0;
-    st = read_block_header(&b, s);
+    /* An empty file in a solid archive can have no data at all. */
+    if (e->size_unknown || e->unpacked_size > 0 || e->packed_size > 0)
+        st = read_block_header(&b, s);
 
     while (st == RK_OK && s->w.pos < end) {
         int sym;
@@ -603,5 +605,6 @@ done:
 }
 
 const rk_codec rk_codec_rar5 = {
-    "rar5", rar5_accepts, rar5_unpack, rar5_free, rk_rar5_pack
+    "rar5", rar5_accepts, rar5_unpack, rar5_free, rk_rar5_pack,
+    rk_rar5_pack_free
 };

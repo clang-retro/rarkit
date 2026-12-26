@@ -174,7 +174,8 @@ static long mem_read(void *ctx, void *buf, size_t len)
     membuf *m = (membuf *)ctx;
     if (len > m->len - m->pos)
         len = m->len - m->pos;
-    memcpy(buf, m->data + m->pos, len);
+    if (len > 0)
+        memcpy(buf, m->data + m->pos, len);
     m->pos += len;
     return (long)len;
 }
@@ -248,6 +249,70 @@ static void roundtrip_rar5(const uint8_t *data, size_t n, const char *what)
     }
 }
 
+/*
+ * Solid: three files in one dictionary. The second and third files copy
+ * the first, so they must pack to a few bytes, and each must unpack with
+ * the decoder state of the files before it.
+ */
+static void test_rar5_solid(void)
+{
+    static const char *files[3] = {
+        "The first file has some text that the next files repeat. 0123456789",
+        "The first file has some text that the next files repeat. 0123456789",
+        "",
+    };
+    void *pstate = NULL, *ustate = NULL;
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        membuf src = { 0 }, packed = { 0 }, out = { 0 };
+        size_t n = strlen(files[i]);
+        rk_pack_args pa;
+        rk_unpack_args ua;
+        rk_entry e;
+
+        src.data = (uint8_t *)files[i];
+        src.len = n;
+        memset(&pa, 0, sizeof pa);
+        pa.in = mem_read;
+        pa.in_ctx = &src;
+        pa.unpacked = n;
+        pa.out = mem_write;
+        pa.out_ctx = &packed;
+        pa.level = 3;
+        pa.dict_log = RK_RAR5_MAX_DICT_LOG;
+        pa.state = &pstate;
+        pa.solid = i > 0;
+        CHECK(rk_rar5_pack(&pa) == RK_OK, "solid pack");
+        if (i == 1)   /* tables and one match; 68 bytes without solid */
+            CHECK(packed.len < 32, "solid repeat is small");
+
+        memset(&e, 0, sizeof e);
+        e.format = RK_FORMAT_RAR5;
+        e.method = 3;
+        e.solid = i > 0;
+        e.priv = (3u << 7) | ((uint64_t)e.solid << 6) |
+                 ((uint64_t)RK_RAR5_MAX_DICT_LOG << 10);
+        e.unpacked_size = n;
+        e.packed_size = packed.len;
+        memset(&ua, 0, sizeof ua);
+        ua.entry = &e;
+        ua.in = mem_read;
+        ua.in_ctx = &packed;
+        ua.out = mem_write;
+        ua.out_ctx = &out;
+        ua.state = &ustate;
+        ua.solid_archive = 1;
+        CHECK(rk_codec_rar5.unpack(&ua) == RK_OK, "solid unpack");
+        CHECK(out.len == n && (n == 0 || memcmp(out.data, files[i], n) == 0),
+              "solid data");
+        free(packed.data);
+        free(out.data);
+    }
+    rk_rar5_pack_free(pstate);
+    rk_codec_rar5.free_state(ustate);
+}
+
 /* Encoder cases: short data, long runs, repeats at many distances. */
 static void test_rar5_pack(void)
 {
@@ -290,6 +355,7 @@ int main(void)
     test_blake2sp();
     test_huff_lengths();
     test_rar5_pack();
+    test_rar5_solid();
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);
         return 1;

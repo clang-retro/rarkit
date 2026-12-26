@@ -23,6 +23,7 @@ rk_status rk_writer_open(rk_writer *w, FILE *fp, rk_format format,
     w->fp = fp;
     w->format = format;
     w->hash = hash;
+    w->start = rk_ftell(fp);
     if (format == RK_FORMAT_RAR5)
         w->ops = &rk_rar5_ops;
     else if (format == RK_FORMAT_RAR4)
@@ -40,6 +41,19 @@ rk_status rk_writer_set_level(rk_writer *w, int level)
         return RK_E_UNSUPPORTED;
     w->level = level;
     return RK_OK;
+}
+
+rk_status rk_writer_set_solid(rk_writer *w, int solid)
+{
+    if (w->count > 0)
+        return RK_E_ARG;
+    if (solid && w->format != RK_FORMAT_RAR5)
+        return RK_E_UNSUPPORTED;
+    /* The archive flags are in the main header: write it again. */
+    w->solid = solid != 0;
+    if (w->start < 0 || rk_fseek(w->fp, w->start, SEEK_SET))
+        return RK_E_IO;
+    return w->ops->write_main(w);
 }
 
 /* State for writing one data area and computing the checksums. */
@@ -104,6 +118,10 @@ static rk_status copy_data(rk_writer *w, rk_entry *e,
     args.out_ctx = p;
     args.level = (int)e->method;
     args.dict_log = (unsigned)RK_COMP_DICTLOG(e->priv);
+    if (w->solid) {
+        args.state = &w->pack_state;
+        args.solid = e->solid;
+    }
     st = codec->pack(&args);
     e->packed_size = args.packed;
     if (st == RK_OK) {
@@ -142,15 +160,28 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
 
     /*
      * Compressed files: method = level, version 0, and the smallest
-     * dictionary that holds the file. Empty files are stored.
+     * dictionary that holds the file. Empty files and directories are
+     * stored, but not in a solid archive: there an entry without the
+     * method and the solid flag breaks the solid chain for 7-Zip (see
+     * docs/format-sources.md).
      */
-    if (w->level > 0 && !e->is_dir && e->unpacked_size > 0) {
+    if (w->level > 0 && (w->solid || (!e->is_dir && e->unpacked_size > 0))) {
+        /*
+         * In a solid archive all files use the largest dictionary, and
+         * each file after the first continues it (solid flag, bit 6).
+         */
+        unsigned log = w->solid ? RK_RAR5_MAX_DICT_LOG
+                                : rk_rar5_dict_log(e->unpacked_size,
+                                                   RK_RAR5_MAX_DICT_LOG);
         e->method = (unsigned)w->level;
-        e->priv = ((uint64_t)e->method << 7) |
-                  ((uint64_t)rk_rar5_dict_log(e->unpacked_size,
-                                                     RK_RAR5_MAX_DICT_LOG) << 10);
+        e->solid = w->solid && w->solid_started;
+        e->priv = ((uint64_t)e->method << 7) | ((uint64_t)e->solid << 6) |
+                  ((uint64_t)log << 10);
         e->packed_size = 0;
+        if (w->solid && !e->is_dir)
+            w->solid_started = 1;
     }
+    w->count++;
 
     head_pos = rk_ftell(w->fp);
     st = w->ops->write_entry(w, e);
@@ -176,7 +207,11 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
 
 rk_status rk_writer_close(rk_writer *w)
 {
-    rk_status st = w->ops->write_end(w);
+    rk_status st;
+
+    rk_codec_rar5.free_pack_state(w->pack_state);
+    w->pack_state = NULL;
+    st = w->ops->write_end(w);
     if (st == RK_OK && fflush(w->fp))
         st = RK_E_IO;
     return st;

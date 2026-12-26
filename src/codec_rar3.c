@@ -1055,5 +1055,5 @@ done:
 }
 
 const rk_codec rk_codec_rar3 = {
-    "rar29", rar3_accepts, rar3_unpack, rar3_free, NULL
+    "rar29", rar3_accepts, rar3_unpack, rar3_free, NULL, NULL
 };

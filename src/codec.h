@@ -42,6 +42,9 @@ typedef struct rk_pack_args {
     void        *out_ctx;
     int          level;        /* 1 (fastest) to 5 (smallest) */
     unsigned     dict_log;     /* dictionary size is 128 KB << dict_log */
+    void       **state;        /* encoder state kept by the writer for
+                                  solid archives, or NULL */
+    int          solid;        /* continue the dictionary in *state */
     uint64_t     packed;       /* out: the number of packed bytes */
 } rk_pack_args;
 
@@ -62,6 +65,9 @@ typedef struct rk_codec {
      * NULL if the codec can only unpack.
      */
     rk_status (*pack)(rk_pack_args *a);
+
+    /* Free a state that pack stored in *a->state. NULL if none. */
+    void (*free_pack_state)(void *state);
 } rk_codec;
 
 /*
@@ -90,6 +96,9 @@ rk_status rk_source_at_end(rk_source_fn in, void *in_ctx);
  * a different number of bytes than a->unpacked.
  */
 rk_status rk_rar5_pack(rk_pack_args *a);
+
+/* Free a RAR 5.0 encoder state that rk_rar5_pack kept. */
+void rk_rar5_pack_free(void *state);
 
 /* Largest dictionary of the RAR 5.0 encoder: 128 KB << 5 = 4 MB. */
 #define RK_RAR5_MAX_DICT_LOG 5u

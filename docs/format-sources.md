@@ -82,6 +82,9 @@ facts above. It also uses these facts:
 | Compression information of a written file: bits 0-5 version 0, bits 7-9 method 1 to 5, bits 10-14 dictionary size | `src/writer.c` | T: technote, file header |
 | A vint can have extra groups: 0x80 bytes and a last 0x00 byte give the same value. bsdtar and rarkit read such a data size field | `rk_put_vint_width` | O: bsdtar on rarkit archives, `tests/roundtrip.sh` |
 | Each Huffman table must be a complete code. 7-Zip gives "Data Error" for a table with only one 1-bit code (bsdtar and rarkit read it); the encoder gives a second symbol a code | `huff_lengths` | O: 7-Zip 25.01 and 26.00 on rarkit archives |
+| In a solid archive, 7-Zip starts a new dictionary at an entry without the method and the solid flag, also at a directory or an empty stored file. So rarkit gives each entry after the first file the method and the solid flag | `rk_writer_add` | O: 7-Zip 25.01 on rarkit archives |
+| A compressed empty file can have no data at all (packed size 0); 7-Zip and bsdtar read it | `rar5_unpack` | O: 7-Zip 25.01 and bsdtar on rarkit archives |
+| The distance history and the tables continue into the next solid file | `rk_rar5_pack` | A; checked with 7-Zip and bsdtar on rarkit solid archives |
 | A block can end in the middle of a file and the next block can start with new tables; bsdtar reads the blocks that rarkit writes | `flush_block` | O: bsdtar on rarkit archives |
 
 ## RAR 1.5 compression (source A)

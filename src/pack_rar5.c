@@ -919,55 +919,96 @@ unsigned rk_rar5_dict_log(uint64_t size, unsigned max_log)
     return log;
 }
 
-rk_status rk_rar5_pack(rk_pack_args *a)
+/* Free an encoder. */
+static void enc_free(rar5_enc *e)
 {
-    rar5_enc *e;
-    int level = a->level < 1 ? 1 : a->level > 5 ? 5 : a->level;
-    unsigned log = a->dict_log > RK_RAR5_MAX_DICT_LOG ? RK_RAR5_MAX_DICT_LOG
-                                                     : a->dict_log;
-    size_t span = 0;
-    rk_status st = RK_OK;
-
-    a->packed = 0;
-    e = (rar5_enc *)calloc(1, sizeof *e);
-    if (!e)
-        return RK_E_NOMEM;
-    e->cfg = levels[level];
-    e->out = a->out;
-    e->out_ctx = a->out_ctx;
-    default_prices(e);
-    e->tok = (token *)malloc(BLOCK_TOKENS * sizeof *e->tok);
-    if (e->cfg.parse == PARSE_PRICE) {
-        /* A span can end with a long match after its last position. */
-        span = OPT_SPAN;
-        e->node = (opt_node *)malloc((OPT_SPAN + MAX_LEN + 1) * sizeof *e->node);
-        e->path = (uint32_t *)malloc((OPT_SPAN + MAX_LEN + 1) * sizeof *e->path);
-        if (!e->node || !e->path)
-            st = RK_E_NOMEM;
-    }
-    if (!e->tok)
-        st = RK_E_NOMEM;
-    if (st == RK_OK) {
-        lzmf_cfg mc;
-        mc.dict = (size_t)0x20000 << log;
-        mc.max_len = MAX_LEN;
-        mc.chain = e->cfg.chain;
-        mc.nice = e->cfg.nice;
-        mc.ahead = span;
-        mc.tree = e->cfg.parse == PARSE_PRICE;
-        st = lzmf_init(&e->mf, a->in, a->in_ctx, a->unpacked, &mc);
-    }
-    if (st == RK_OK)
-        st = e->cfg.parse == PARSE_PRICE ? encode_price(e) : encode(e);
-    if (st == RK_OK)
-        st = rk_source_at_end(a->in, a->in_ctx);
-    a->packed = e->packed;
-
     lzmf_free(&e->mf);
     bo_free(&e->body);
     free(e->tok);
     free(e->node);
     free(e->path);
     free(e);
+}
+
+/*
+ * Make an encoder.
+ *   a    - the pack arguments: level, dictionary and the first source.
+ *   more - nonzero if more files follow in the same dictionary.
+ * Returns the encoder, or NULL if there is not enough memory.
+ */
+static rar5_enc *enc_new(const rk_pack_args *a, int more)
+{
+    int level = a->level < 1 ? 1 : a->level > 5 ? 5 : a->level;
+    unsigned log = a->dict_log > RK_RAR5_MAX_DICT_LOG ? RK_RAR5_MAX_DICT_LOG
+                                                     : a->dict_log;
+    rar5_enc *e = (rar5_enc *)calloc(1, sizeof *e);
+    lzmf_cfg mc;
+
+    if (!e)
+        return NULL;
+    e->cfg = levels[level];
+    default_prices(e);
+    e->tok = (token *)malloc(BLOCK_TOKENS * sizeof *e->tok);
+    if (e->cfg.parse == PARSE_PRICE) {
+        /* A span can end with a long match after its last position. */
+        e->node = (opt_node *)malloc((OPT_SPAN + MAX_LEN + 1) * sizeof *e->node);
+        e->path = (uint32_t *)malloc((OPT_SPAN + MAX_LEN + 1) * sizeof *e->path);
+    }
+    memset(&mc, 0, sizeof mc);
+    mc.dict = (size_t)0x20000 << log;
+    mc.max_len = MAX_LEN;
+    mc.chain = e->cfg.chain;
+    mc.nice = e->cfg.nice;
+    mc.ahead = e->cfg.parse == PARSE_PRICE ? OPT_SPAN : 0;
+    mc.tree = e->cfg.parse == PARSE_PRICE;
+    mc.more = more;
+    if (!e->tok || (e->cfg.parse == PARSE_PRICE && (!e->node || !e->path)) ||
+        lzmf_init(&e->mf, a->in, a->in_ctx, a->unpacked, &mc) != RK_OK) {
+        enc_free(e);
+        return NULL;
+    }
+    return e;
+}
+
+rk_status rk_rar5_pack(rk_pack_args *a)
+{
+    rar5_enc *e = a->state ? (rar5_enc *)*a->state : NULL;
+    rk_status st;
+
+    a->packed = 0;
+
+    /*
+     * A solid file continues the encoder of the file before it: its
+     * buffer, its distance history and its prices, as the decoder keeps
+     * them. Other files start a new encoder.
+     */
+    if (e && a->solid) {
+        lzmf_next_source(&e->mf, a->in, a->in_ctx, a->unpacked);
+    } else {
+        if (e)
+            enc_free(e);
+        e = enc_new(a, a->state != NULL);
+        if (a->state)
+            *a->state = e;
+        if (!e)
+            return RK_E_NOMEM;
+    }
+    e->out = a->out;
+    e->out_ctx = a->out_ctx;
+    e->packed = 0;
+
+    st = e->cfg.parse == PARSE_PRICE ? encode_price(e) : encode(e);
+    if (st == RK_OK)
+        st = rk_source_at_end(a->in, a->in_ctx);
+    a->packed = e->packed;
+
+    if (!a->state)
+        enc_free(e);
     return st;
+}
+
+void rk_rar5_pack_free(void *state)
+{
+    if (state)
+        enc_free((rar5_enc *)state);
 }
