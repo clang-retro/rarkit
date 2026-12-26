@@ -33,6 +33,7 @@ const char *rk_strerror(rk_status st)
     case RK_E_NOMEM:       return "out of memory";
     case RK_E_ARG:         return "bad argument";
     case RK_E_PASSWORD:    return "password is missing or wrong, or the data is damaged";
+    case RK_E_VOLUME:      return "the next volume is missing or not valid";
     }
     return "unknown error";
 }
@@ -104,6 +105,122 @@ done:
     return st;
 }
 
+/* How the reader opens the next volumes. */
+struct rk_volumes {
+    rk_volume_fn fn;
+    void        *ctx;
+    FILE        *first;   /* the caller's stream: the reader does not close it */
+};
+
+rk_status rk_reader_set_volumes(rk_reader *r, rk_volume_fn fn, void *ctx)
+{
+    if (!r->vols) {
+        r->vols = (struct rk_volumes *)calloc(1, sizeof *r->vols);
+        if (!r->vols)
+            return RK_E_NOMEM;
+        r->vols->first = r->fp;
+    }
+    r->vols->fn = fn;
+    r->vols->ctx = ctx;
+    return RK_OK;
+}
+
+/*
+ * Move the reader to the start of the next volume: open it, find its
+ * signature and read its main header.
+ *   r - the reader. On success, fp, vol_index and next_block are for
+ *       the new volume.
+ * Returns RK_OK, RK_E_UNSUPPORTED if no volume function is set,
+ * RK_E_VOLUME if the volume is missing or of another format, or the
+ * error of the main header.
+ */
+static rk_status open_next_volume(rk_reader *r)
+{
+    const rk_format_ops *ops = r->ops;
+    FILE *fp;
+    rk_status st;
+
+    if (!r->vols || !r->vols->fn)
+        return RK_E_UNSUPPORTED;
+    fp = r->vols->fn(r->vols->ctx, r->vol_index + 1, r->new_naming);
+    if (!fp)
+        return RK_E_VOLUME;
+    if (r->fp != r->vols->first)
+        fclose(r->fp);
+    r->fp = fp;
+    r->vol_index++;
+    r->next_volume = 0;
+
+    /* Each volume has its own encryption header. */
+    free(r->head_cbc);
+    r->head_cbc = NULL;
+    st = find_signature(r);
+    if (st == RK_OK && r->ops != ops)
+        st = RK_E_VOLUME;
+    if (st == RK_E_FORMAT)
+        st = RK_E_VOLUME;
+    if (st == RK_OK)
+        st = r->ops->read_main(r);
+    return st;
+}
+
+rk_status rk_volume_name(const char *first, unsigned index, int new_naming,
+                         char *out, size_t size)
+{
+    size_t len = strlen(first), ext = len, slash = 0, i;
+    int n;
+
+    /* The extension starts at the last '.' after the last separator. */
+    for (i = 0; i < len; i++)
+        if (first[i] == '/' || first[i] == '\\')
+            slash = i + 1;
+    for (i = len; i > slash; i--)
+        if (first[i - 1] == '.') {
+            ext = i - 1;
+            break;
+        }
+
+    if (new_naming) {
+        /* The last digits before the extension: name.part01.rar */
+        size_t end = ext, start;
+        unsigned long v = 0;
+        while (end > slash && !(first[end - 1] >= '0' && first[end - 1] <= '9'))
+            end--;
+        start = end;
+        while (start > slash && first[start - 1] >= '0' && first[start - 1] <= '9')
+            start--;
+        if (start == end || end - start > 9)
+            return RK_E_ARG;
+        for (i = start; i < end; i++)
+            v = v * 10 + (unsigned long)(first[i] - '0');
+        n = snprintf(out, size, "%.*s%0*lu%s", (int)start, first,
+                     (int)(end - start), v + index, first + end);
+    } else {
+        /*
+         * name.rar, name.r00 ... name.r99, name.s00 ...: volume t > 0 has
+         * the extension (r + (t - 1) / 100, (t - 1) % 100). "first" can
+         * be a later volume; then count from it. Keep the case.
+         */
+        const char *x = first + ext;
+        int upper = ext + 1 < len && x[1] >= 'A' && x[1] <= 'Z';
+        unsigned t = index;
+        char lead = (char)(x[1] | 0x20);
+        if (len - ext == 4 && lead >= 'r' && lead <= 'z' &&
+            x[2] >= '0' && x[2] <= '9' && x[3] >= '0' && x[3] <= '9')
+            t += (unsigned)(lead - 'r') * 100 + (unsigned)(x[2] - '0') * 10 +
+                 (unsigned)(x[3] - '0') + 1;
+        if (t == 0)
+            n = snprintf(out, size, "%s", first);
+        else if ((t - 1) / 100 > (unsigned)('z' - 'r'))
+            return RK_E_ARG;
+        else
+            n = snprintf(out, size, "%.*s.%c%02u", (int)ext, first,
+                         (upper ? 'R' : 'r') + (int)((t - 1) / 100),
+                         (t - 1) % 100);
+    }
+    return n < 0 || (size_t)n >= size ? RK_E_ARG : RK_OK;
+}
+
 rk_status rk_reader_open(rk_reader *r, FILE *fp)
 {
     return rk_reader_open_password(r, fp, NULL);
@@ -153,7 +270,8 @@ rk_status rk_reader_keys(rk_reader *r, const rk_crypt *info, rk_keys *k)
 /* Return 1 if a codec must see this entry to unpack later entries. */
 static int needs_unpack_for_state(const rk_reader *r, const rk_entry *e)
 {
-    return r->solid && !e->is_dir && e->method != 0 && !e->split;
+    return r->solid && !e->is_dir && e->method != 0 &&
+           !(e->split & RK_SPLIT_BEFORE);
 }
 
 rk_status rk_reader_next(rk_reader *r, rk_entry *e)
@@ -173,11 +291,34 @@ rk_status rk_reader_next(rk_reader *r, rk_entry *e)
             return st;
     }
 
-    st = r->ops->read_entry(r, e);
-    if (st != RK_OK) {
-        r->done = 1;
-        return st;
+    /*
+     * Read the next entry. At the end of a volume that is not the last,
+     * go on in the next volume. Skip the parts of a file whose data was
+     * not read: they are the same entry.
+     */
+    for (;;) {
+        st = r->ops->read_entry(r, e);
+        /* Old volumes have no end block: a split file shows that more
+           volumes follow. */
+        if (st == RK_EOF &&
+            (r->next_volume || (r->volume && r->split_pending))) {
+            st = open_next_volume(r);
+            if (st == RK_E_UNSUPPORTED)
+                st = RK_EOF;   /* one volume only: stop at its end */
+            if (st == RK_OK)
+                continue;
+        }
+        if (st != RK_OK) {
+            r->done = 1;
+            return st;
+        }
+        if ((e->split & RK_SPLIT_BEFORE) && r->split_pending) {
+            r->split_pending = (e->split & RK_SPLIT_AFTER) != 0;
+            continue;
+        }
+        break;
     }
+    r->split_pending = (e->split & RK_SPLIT_AFTER) != 0;
     if (needs_unpack_for_state(r, e)) {
         r->skipped = (rk_entry *)malloc(sizeof *e);
         if (!r->skipped)
@@ -198,6 +339,12 @@ static void reset_codec_state(rk_reader *r)
 
 void rk_reader_close(rk_reader *r)
 {
+    if (r->vols && r->fp != r->vols->first) {
+        fclose(r->fp);
+        r->fp = r->vols->first;
+    }
+    free(r->vols);
+    r->vols = NULL;
     reset_codec_state(r);
     free(r->skipped);
     r->skipped = NULL;
@@ -216,8 +363,18 @@ void rk_reader_close(rk_reader *r)
 
 /* State for reading one data area and checking the unpacked bytes. */
 typedef struct unpack_ctx {
+    rk_reader   *r;
     FILE        *fp;
-    uint64_t     left;     /* packed bytes not yet read */
+    uint64_t     left;     /* packed bytes not yet read in this part */
+    rk_status    st;       /* error from a volume change, or RK_OK */
+
+    /*
+     * The current part of a split file. Each part has the checksum of
+     * its packed data; the last part has the checksums of the file.
+     */
+    rk_entry    *part;
+    uint32_t     part_crc; /* CRC32 of the packed data of this part */
+    const rk_keys *keys;   /* the file keys, for tweaked checksums */
     rk_cbc      *cbc;      /* set for encrypted data */
     uint8_t      dbuf[DEC_BUF];  /* decrypted bytes */
     size_t       dlen, dpos;
@@ -228,10 +385,65 @@ typedef struct unpack_ctx {
     rk_blake2sp  b2;
 } unpack_ctx;
 
-/* Read packed bytes, limited to the data area. */
+/*
+ * Go from one part of a split file to the next: check the part, open
+ * the next volume and find the file header of the next part.
+ *   u - the unpack state. On success, fp, left and part are for the
+ *       next part.
+ * Returns RK_OK, RK_E_CRC, RK_E_VOLUME, or another error.
+ */
+static rk_status next_part(unpack_ctx *u)
+{
+    rk_reader *r = u->r;
+    rk_entry *p = u->part;
+    char name[RK_NAME_MAX];
+    rk_status st;
+
+    /*
+     * The CRC32 of the packed (encrypted) data of the part. RAR 5.0
+     * changes it with the key, as it does the file checksum.
+     */
+    if (p->has_crc) {
+        uint32_t crc = p->encrypted && p->crypt.tweak
+                     ? rk_rar5_tweak_crc(u->keys, u->part_crc) : u->part_crc;
+        if (crc != p->data_crc)
+            return p->encrypted && !p->crypt.has_check ? RK_E_PASSWORD
+                                                       : RK_E_CRC;
+    }
+    if (p->size_unknown)
+        return RK_E_FORMAT;
+    memcpy(name, p->name, sizeof name);
+
+    /* After the part, the volume must end (service blocks are skipped). */
+    st = r->ops->read_entry(r, p);
+    if (st == RK_EOF && (r->next_volume || r->volume))
+        st = open_next_volume(r);
+    else if (st == RK_OK)
+        st = RK_E_VOLUME;   /* a part in the same volume is not valid */
+    if (st == RK_OK)
+        st = r->ops->read_entry(r, p);
+    if (st == RK_EOF)
+        st = RK_E_VOLUME;
+    if (st != RK_OK)
+        return st;
+    if (!(p->split & RK_SPLIT_BEFORE) || strcmp(name, p->name) != 0)
+        return RK_E_VOLUME;
+    r->split_pending = (p->split & RK_SPLIT_AFTER) != 0;
+    u->fp = r->fp;
+    u->left = p->packed_size;
+    u->part_crc = 0;
+    return rk_fseek(u->fp, p->data_offset, SEEK_SET) ? RK_E_IO : RK_OK;
+}
+
+/* Read packed bytes, limited to the data area of the file. */
 static long raw_read(unpack_ctx *u, void *buf, size_t len)
 {
     size_t got;
+    while (u->left == 0 && (u->part->split & RK_SPLIT_AFTER)) {
+        u->st = next_part(u);
+        if (u->st != RK_OK)
+            return -1;
+    }
     if ((uint64_t)len > u->left)
         len = (size_t)u->left;
     if (len == 0)
@@ -240,6 +452,8 @@ static long raw_read(unpack_ctx *u, void *buf, size_t len)
     if (got == 0)
         return ferror(u->fp) ? -1 : 0;
     u->left -= got;
+    if (u->part->split & RK_SPLIT_AFTER)
+        u->part_crc = rk_crc32(u->part_crc, buf, got);
     return (long)got;
 }
 
@@ -301,7 +515,8 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
         r->skipped = NULL;
     }
     memset(&keys, 0, sizeof keys);
-    if (e->split)
+    if ((e->split & RK_SPLIT_BEFORE) ||
+        ((e->split & RK_SPLIT_AFTER) && (!r->vols || !r->vols->fn)))
         return RK_E_UNSUPPORTED;
     if (e->encrypted) {
         if (e->crypt.method != RK_CRYPT_AES256 &&
@@ -327,6 +542,14 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
     u = (unpack_ctx *)calloc(1, sizeof *u);
     if (!u)
         return RK_E_NOMEM;
+    u->part = (rk_entry *)malloc(sizeof *u->part);
+    if (!u->part) {
+        free(u);
+        return RK_E_NOMEM;
+    }
+    memcpy(u->part, e, sizeof *e);
+    u->keys = &keys;
+    u->r = r;
     u->fp = r->fp;
     u->left = e->packed_size;
     u->sink = sink;
@@ -347,6 +570,13 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
         a.solid_archive = r->solid;
         st = codec->unpack(&a);
     }
+    if (u->st != RK_OK) {
+        st = u->st;   /* the volume error, not the codec's read error */
+        r->done = 1;  /* the reader is not at a block: stop */
+    }
+
+    /* The checksums of the file are in its last part. */
+    e = u->part;
 
     /*
      * Compare the checksums of the unpacked bytes. With the tweak flag,
@@ -376,6 +606,7 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
         st = RK_E_PASSWORD;
     if (e->encrypted)
         memset(&keys, 0, sizeof keys);
+    free(u->part);
     free(u);
     return st;
 }

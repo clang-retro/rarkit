@@ -53,8 +53,10 @@ static int store_accepts(const rk_entry *e)
 static rk_status store_unpack(const rk_unpack_args *a)
 {
     const rk_entry *e = a->entry;
-    uint64_t n = e->encrypted ? e->unpacked_size : e->packed_size;
-    if (!e->size_unknown &&
+    uint64_t n = e->size_unknown ? e->packed_size : e->unpacked_size;
+    /* The data area holds the file, and AES padding when encrypted. The
+       data of a split file is in more than one volume. */
+    if (!e->size_unknown && !e->split &&
         (e->encrypted ? e->packed_size < n : e->packed_size != n))
         return RK_E_FORMAT;
     return copy_exact(a->in, a->in_ctx, n, (rk_write_fn)a->out, a->out_ctx);

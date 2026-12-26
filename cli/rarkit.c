@@ -36,7 +36,7 @@ static int usage(void)
     fputs("rarkit - archiver for the RAR 1.5 to 5.0 formats\n"
           "\n"
           "usage:\n"
-          "  rarkit a [-4] [-b] [-mN] [-s] [-pPW|-hpPW] archive.rar path...\n"
+          "  rarkit a [-4] [-b] [-mN] [-s] [-pPW|-hpPW] [-vSIZE] archive.rar path...\n"
           "                                       create an archive\n"
           "  rarkit l [-pPW] archive.rar          list the contents\n"
           "  rarkit t [-pPW] archive.rar          test the checksums\n"
@@ -50,6 +50,8 @@ static int usage(void)
           "  -pPW  password PW: encrypt the file data (a), or read\n"
           "        encrypted files and headers (l, t, x)\n"
           "  -hpPW password PW: encrypt the file data and the headers\n"
+          "  -vSIZE make volumes of SIZE bytes; k, m, g: 1024, 1024^2,\n"
+          "        1024^3 (a.part1.rar, a.part2.rar; with -4: a.rar, a.r00)\n"
           "  -y  replace files that exist\n", stderr);
     return EXIT_USAGE;
 }
@@ -59,10 +61,106 @@ static int usage(void)
 /* State for the "a" command. */
 typedef struct add_ctx {
     rk_writer   w;
-    const char *archive;
+    const char *archive;     /* the first volume */
+    char      **volumes;     /* names of the volumes after the first */
+    unsigned    nvolumes;
     int         warnings;
     rk_status   fatal;
 } add_ctx;
+
+/*
+ * Return 1 if a path is the archive or one of its volumes, so that the
+ * archive does not add itself.
+ */
+static int is_archive(const add_ctx *a, const char *path)
+{
+    unsigned i;
+    if (rk_same_file(path, a->archive))
+        return 1;
+    for (i = 0; i < a->nvolumes; i++)
+        if (rk_same_file(path, a->volumes[i]))
+            return 1;
+    return 0;
+}
+
+/*
+ * Create the next volume (rk_wvolume_fn).
+ *   ctx   - the add state.
+ *   index - the volume number: 1 for the second volume.
+ * Returns the stream, or NULL with a message.
+ */
+static FILE *create_volume(void *ctx, unsigned index)
+{
+    add_ctx *a = (add_ctx *)ctx;
+    char name[4096], **names;
+    FILE *fp;
+
+    if (rk_volume_name(a->archive, index, rk_writer_new_naming(&a->w), name,
+                       sizeof name) != RK_OK)
+        return NULL;
+    names = (char **)realloc(a->volumes, (a->nvolumes + 1) * sizeof *names);
+    if (!names)
+        return NULL;
+    a->volumes = names;
+    a->volumes[a->nvolumes] = (char *)malloc(strlen(name) + 1);
+    if (!a->volumes[a->nvolumes])
+        return NULL;
+    strcpy(a->volumes[a->nvolumes++], name);
+    fp = fopen(name, "wb");
+    if (!fp)
+        fprintf(stderr, "rarkit: cannot create %s\n", name);
+    else
+        printf("Volume  %s\n", name);
+    return fp;
+}
+
+/*
+ * Read a volume size: a number with an optional k, m or g (1024, 1024^2,
+ * 1024^3).
+ * Returns the size, or 0 if the text is not valid.
+ */
+static uint64_t parse_size(const char *t)
+{
+    uint64_t v = 0;
+    if (*t < '0' || *t > '9')
+        return 0;
+    for (; *t >= '0' && *t <= '9'; t++) {
+        if (v > (UINT64_MAX - 9) / 10)
+            return 0;
+        v = v * 10 + (uint64_t)(*t - '0');
+    }
+    switch (*t) {
+    case 0:              return v;
+    case 'k': case 'K':  v <<= 10; break;
+    case 'm': case 'M':  v <<= 20; break;
+    case 'g': case 'G':  v <<= 30; break;
+    default:             return 0;
+    }
+    return t[1] == 0 ? v : 0;
+}
+
+/*
+ * Make the name of the first volume. RAR 5.0: a.rar becomes a.part1.rar.
+ * RAR 4.x: the name does not change (the next volumes are a.r00 ...).
+ *   name   - the archive name that the user gave.
+ *   format - the archive format.
+ * Returns a new string, or NULL.
+ */
+static char *first_volume_name(const char *name, rk_format format)
+{
+    size_t n = strlen(name);
+    char *out = (char *)malloc(n + 16);
+    if (!out)
+        return NULL;
+    strcpy(out, name);
+    if (format == RK_FORMAT_RAR5) {
+        if (n >= 4 && name[n - 4] == '.' && (name[n - 3] | 0x20) == 'r' &&
+            (name[n - 2] | 0x20) == 'a' && (name[n - 1] | 0x20) == 'r')
+            out[n - 4] = 0;
+        strcat(out, ".part1.rar");
+    }
+    return out;
+}
 
 /* Give file bytes to the writer. */
 static long file_source(void *ctx, void *buf, size_t len)
@@ -154,7 +252,7 @@ static int add_path(add_ctx *a, const char *path)
         a->warnings++;
         return 0;
     }
-    if (rk_same_file(path, a->archive))
+    if (is_archive(a, path))
         return 0;
 
     memset(&e, 0, sizeof e);
@@ -220,6 +318,9 @@ static int cmd_add(int argc, char **argv)
     rk_format format = RK_FORMAT_RAR5;
     FILE *fp;
     int i = 0, level = -1, solid = 0, headers = 0;
+    uint64_t volume_size = 0;
+    char *first = NULL;
+    unsigned v;
     rk_status st;
 
     for (; i < argc && argv[i][0] == '-'; i++) {
@@ -234,7 +335,14 @@ static int cmd_add(int argc, char **argv)
             headers = 1;
         } else if (strncmp(argv[i], "-p", 2) == 0 && argv[i][2])
             password = argv[i] + 2;
-        else if (strncmp(argv[i], "-m", 2) == 0 && argv[i][2] >= '0' &&
+        else if (strncmp(argv[i], "-v", 2) == 0) {
+            volume_size = parse_size(argv[i] + 2);
+            if (volume_size < RK_VOLUME_MIN) {
+                fprintf(stderr, "rarkit: -v needs a size of %d bytes or more\n",
+                        RK_VOLUME_MIN);
+                return EXIT_USAGE;
+            }
+        } else if (strncmp(argv[i], "-m", 2) == 0 && argv[i][2] >= '0' &&
                  argv[i][2] <= '5' && argv[i][3] == 0)
             level = argv[i][2] - '0';
         else
@@ -242,6 +350,11 @@ static int cmd_add(int argc, char **argv)
     }
     if (format == RK_FORMAT_RAR4 && hash == RK_HASH_BLAKE2) {
         fputs("rarkit: -b needs the RAR 5.0 format\n", stderr);
+        return EXIT_USAGE;
+    }
+    if (hash == RK_HASH_BLAKE2 && password && volume_size) {
+        /* See rk_writer_set_volumes. */
+        fputs("rarkit: -b cannot be used with a password and -v\n", stderr);
         return EXIT_USAGE;
     }
     if (level < 0)
@@ -255,6 +368,12 @@ static int cmd_add(int argc, char **argv)
 
     memset(&a, 0, sizeof a);
     a.archive = argv[i++];
+    if (volume_size) {
+        first = first_volume_name(a.archive, format);
+        if (!first)
+            return EXIT_FATAL;
+        a.archive = first;
+    }
     fp = fopen(a.archive, "wb");
     if (!fp) {
         fprintf(stderr, "rarkit: cannot create %s\n", a.archive);
@@ -267,18 +386,32 @@ static int cmd_add(int argc, char **argv)
         st = rk_writer_set_solid(&a.w, 1);
     if (st == RK_OK && password)
         st = rk_writer_set_password(&a.w, password, headers);
+    if (st == RK_OK && volume_size)
+        st = rk_writer_set_volumes(&a.w, volume_size, create_volume, &a);
     for (; st == RK_OK && i < argc; i++)
         if (add_path(&a, argv[i]))
             st = a.fatal;
-    if (st == RK_OK)
-        st = rk_writer_close(&a.w);
+    {
+        /* Close also after an error: it frees the state and the volumes. */
+        rk_status cs = rk_writer_close(&a.w);
+        if (st == RK_OK)
+            st = cs;
+    }
     if (fclose(fp) && st == RK_OK)
         st = RK_E_IO;
     if (st != RK_OK) {
         fprintf(stderr, "rarkit: %s\n", rk_strerror(st));
         remove(a.archive);
-        return EXIT_FATAL;
     }
+    for (v = 0; v < a.nvolumes; v++) {
+        if (st != RK_OK)
+            remove(a.volumes[v]);
+        free(a.volumes[v]);
+    }
+    free(a.volumes);
+    free(first);
+    if (st != RK_OK)
+        return EXIT_FATAL;
     return a.warnings ? EXIT_WARN : EXIT_OK;
 }
 
@@ -286,6 +419,27 @@ static int cmd_add(int argc, char **argv)
 
 /* Called for each entry by for_each_entry. Returns an exit code. */
 typedef int (*entry_fn)(void *ctx, rk_reader *r, rk_entry *e);
+
+/*
+ * Open a later volume of the archive (rk_volume_fn).
+ *   ctx        - the name of the volume that the user gave.
+ *   index      - the volume number, counted from that volume.
+ *   new_naming - the naming style of the archive.
+ * Returns the open stream, or NULL with a message.
+ */
+static FILE *open_volume(void *ctx, unsigned index, int new_naming)
+{
+    char name[4096];
+    FILE *fp = NULL;
+    if (rk_volume_name((const char *)ctx, index, new_naming, name,
+                       sizeof name) == RK_OK)
+        fp = fopen(name, "rb");
+    if (!fp)
+        fprintf(stderr, "rarkit: cannot open the next volume %s\n",
+                rk_volume_name((const char *)ctx, index, new_naming, name,
+                               sizeof name) == RK_OK ? name : "(no name)");
+    return fp;
+}
 
 /*
  * Open an archive and call fn for each file entry. Service entries
@@ -314,6 +468,8 @@ static int for_each_entry(const char *path, entry_fn fn, void *ctx)
         fclose(fp);
         return EXIT_PASSWORD;
     }
+    if (st == RK_OK)
+        st = rk_reader_set_volumes(&r, open_volume, (void *)path);
     while (st == RK_OK) {
         st = rk_reader_next(&r, &e);
         if (st == RK_OK) {
@@ -384,6 +540,10 @@ static int report(const rk_entry *e, rk_status st)
     if (st == RK_OK) {
         printf("OK      %s\n", e->name);
         return EXIT_OK;
+    }
+    if (st == RK_E_UNSUPPORTED && (e->split & RK_SPLIT_BEFORE)) {
+        printf("SKIP    %s (starts in the volume before)\n", e->name);
+        return EXIT_WARN;
     }
     if (st == RK_E_UNSUPPORTED) {
         printf("SKIP    %s (%s, method %s)\n", e->name,

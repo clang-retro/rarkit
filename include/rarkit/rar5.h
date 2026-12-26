@@ -49,6 +49,11 @@ enum {
     RK_MHFL_LOCK     = 0x0010
 };
 
+/* End of archive header flags. */
+enum {
+    RK_ENDFL_NEXTVOL = 0x0001   /* a volume, and not the last volume */
+};
+
 /* File and service header flags. */
 enum {
     RK_FFL_DIR       = 0x0001,

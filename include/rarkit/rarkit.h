@@ -34,7 +34,8 @@ typedef enum rk_status {
     RK_E_UNSUPPORTED = -4, /* a valid feature that rarkit cannot handle */
     RK_E_NOMEM       = -5,
     RK_E_ARG         = -6, /* the caller gave a bad argument */
-    RK_E_PASSWORD    = -7  /* the password is missing or wrong */
+    RK_E_PASSWORD    = -7, /* the password is missing or wrong */
+    RK_E_VOLUME      = -8  /* the next volume is missing or wrong */
 } rk_status;
 
 /* Return a short text for a status code. */
@@ -54,6 +55,12 @@ enum {
     RK_CRYPT_AES256 = 1,   /* RAR 5.0 */
     RK_CRYPT_AES128 = 2,   /* RAR 3.x and 4.x */
     RK_CRYPT_OLD    = 3    /* RAR 1.5 and 2.0 ciphers: not supported */
+};
+
+/* Bits of rk_entry.split. */
+enum {
+    RK_SPLIT_BEFORE = 1,  /* the data starts in the volume before */
+    RK_SPLIT_AFTER  = 2   /* the data continues in the next volume */
 };
 
 /* How the data of an entry is encrypted. */
@@ -97,7 +104,7 @@ typedef struct rk_entry {
 
     int       encrypted;         /* the data is encrypted: see crypt */
     rk_crypt  crypt;
-    int       split;             /* data continues in another volume */
+    int       split;             /* RK_SPLIT_* bits */
     uint64_t  redir_type;        /* 0 if not a link */
     char      redir_target[RK_NAME_MAX];
 
@@ -117,6 +124,13 @@ typedef struct rk_reader {
     int                          solid;
     int                          volume;
     int                          done;
+
+    /* Volumes (internal). */
+    struct rk_volumes           *vols;      /* NULL: one file only */
+    unsigned                     vol_index; /* 0 for the first volume */
+    int                          new_naming; /* names are name.partN.rar */
+    int                          next_volume; /* the end header says more */
+    int                          split_pending; /* the last entry continues */
 
     /* Codec state for solid archives (internal). */
     const struct rk_codec       *state_codec;
@@ -181,7 +195,48 @@ typedef int (*rk_sink_fn)(void *ctx, const void *data, size_t len);
 rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
                            rk_sink_fn sink, void *ctx);
 
-/* Free the memory of a reader. The caller closes the stream. */
+/*
+ * Open the next volume of a multivolume archive.
+ *   ctx        - the value given to rk_reader_set_volumes.
+ *   index      - the volume number: 1 for the second volume, and so on.
+ *   new_naming - nonzero if the names are name.partN.rar, zero for
+ *                name.rar, name.r00, name.r01 (see rk_volume_name).
+ * Returns a binary stream, open for reading and seekable, or NULL if
+ * the volume is missing. The reader closes it.
+ */
+typedef FILE *(*rk_volume_fn)(void *ctx, unsigned index, int new_naming);
+
+/*
+ * Let the reader continue into the next volumes of a multivolume
+ * archive. Call it after rk_reader_open. Without it, the reader reads
+ * only one volume, and the data of a file that continues in the next
+ * volume gives RK_E_UNSUPPORTED.
+ *   r   - the reader.
+ *   fn  - opens a volume.
+ *   ctx - passed to fn.
+ * Returns RK_OK or RK_E_NOMEM.
+ */
+rk_status rk_reader_set_volumes(rk_reader *r, rk_volume_fn fn, void *ctx);
+
+/*
+ * Make the name of a volume from the name of the first volume.
+ *   first      - the name of a volume, for example "a.part1.rar" or
+ *                "a.rar" (the first volume) or "a.r03".
+ *   index      - the volume number counted from "first": 0 for "first",
+ *                1 for the volume after it, and so on.
+ *   new_naming - nonzero: change the last number before the extension
+ *                (a.part1.rar, a.part2.rar, ..., a.part10.rar; a
+ *                number with leading zeros keeps its width). Zero:
+ *                a.rar, a.r00, a.r01, ..., a.r99, a.s00.
+ *   out, size  - receives the name.
+ * Returns RK_OK, or RK_E_ARG if the name has no number (new naming),
+ * or out is too small.
+ */
+rk_status rk_volume_name(const char *first, unsigned index, int new_naming,
+                         char *out, size_t size);
+
+/* Free the memory of a reader. The caller closes the stream that it
+   gave to rk_reader_open; the reader closes the next volumes. */
 void rk_reader_close(rk_reader *r);
 
 /* -------------------------------------------------------------- writer */
@@ -210,6 +265,9 @@ typedef struct rk_writer {
     struct rk_keycache          *keys;          /* keys of the archive salt */
     rk_crypt                     crypt;         /* salt and check value */
     struct rk_cbc               *head_cbc;      /* set if headers are encrypted */
+    struct rk_wvolumes          *vols;          /* NULL: one file only */
+    unsigned                     vol_index;     /* 0 for the first volume */
+    int                          vol_last;      /* writing the last end header */
 } rk_writer;
 
 /*
@@ -257,6 +315,43 @@ rk_status rk_writer_set_solid(rk_writer *w, int solid);
 rk_status rk_writer_set_password(rk_writer *w, const char *password,
                                  int headers);
 
+/*
+ * Open the next volume of a multivolume archive for writing.
+ *   ctx   - the value given to rk_writer_set_volumes.
+ *   index - the volume number: 1 for the second volume, and so on. Make
+ *           the name with rk_volume_name and rk_writer_new_naming.
+ * Returns a binary stream, open for writing and seekable, or NULL. The
+ * writer closes it.
+ */
+typedef FILE *(*rk_wvolume_fn)(void *ctx, unsigned index);
+
+/* The smallest volume size for rk_writer_set_volumes. */
+#define RK_VOLUME_MIN 4096
+
+/*
+ * Write a multivolume archive: when a volume reaches the size, the
+ * writer ends it and continues in the next volume. Files can continue
+ * from one volume to the next. Call it before the first rk_writer_add.
+ *   w    - the writer. The stream of rk_writer_open is the first volume.
+ *   size - the largest size of a volume in bytes, at least
+ *          RK_VOLUME_MIN.
+ *   fn   - opens the next volumes.
+ *   ctx  - passed to fn.
+ * Returns RK_OK, RK_E_ARG if entries were added or the size is too
+ * small, RK_E_UNSUPPORTED for BLAKE2sp checksums with a password (the
+ * parts of a file cannot get a checksum that all readers accept),
+ * RK_E_NOMEM or RK_E_IO.
+ */
+rk_status rk_writer_set_volumes(rk_writer *w, uint64_t size,
+                                rk_wvolume_fn fn, void *ctx);
+
+/*
+ * Return the volume naming style of the format: 1 for name.partN.rar
+ * (RAR 5.0), 0 for name.rar, name.r00, name.r01 (RAR 4.x, which old
+ * readers and MS-DOS names need). Use it with rk_volume_name.
+ */
+int rk_writer_new_naming(const rk_writer *w);
+
 /* A source that gives file data. Returns bytes read, 0 at end, -1 on error. */
 typedef long (*rk_source_fn)(void *ctx, void *buf, size_t len);
 
@@ -276,7 +371,8 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
 
 /*
  * Finish the archive and free the writer state. The caller closes the
- * stream. Call it also after an error, to free the state.
+ * stream of rk_writer_open; the writer closes the next volumes. Call it
+ * also after an error, to free the state.
  * Returns RK_OK or RK_E_IO.
  */
 rk_status rk_writer_close(rk_writer *w);

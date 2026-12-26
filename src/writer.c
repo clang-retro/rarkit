@@ -99,6 +99,95 @@ rk_status rk_writer_set_password(rk_writer *w, const char *password,
     return w->ops->write_main(w);
 }
 
+/* How the writer makes the next volumes. */
+struct rk_wvolumes {
+    uint64_t      size;     /* the largest volume size */
+    rk_wvolume_fn fn;
+    void         *ctx;
+    FILE         *first;    /* the caller's stream: not closed here */
+    long long     start;    /* position of the current volume's start */
+};
+
+/*
+ * Room for the end header of a volume: the RAR 4.x end block with the
+ * volume number (9 bytes) or the RAR 5.0 end header (8 bytes), with
+ * the salt or IV and the padding of encrypted headers.
+ */
+#define END_ROOM 48
+
+rk_status rk_writer_set_volumes(rk_writer *w, uint64_t size,
+                                rk_wvolume_fn fn, void *ctx)
+{
+    if (w->count > 0 || size < RK_VOLUME_MIN || !fn)
+        return RK_E_ARG;
+    /* No part checksum for this case: see rar5_write_entry. */
+    if (w->password && w->hash == RK_HASH_BLAKE2)
+        return RK_E_UNSUPPORTED;
+    if (!w->vols) {
+        w->vols = (struct rk_wvolumes *)calloc(1, sizeof *w->vols);
+        if (!w->vols)
+            return RK_E_NOMEM;
+    }
+    w->vols->size = size;
+    w->vols->fn = fn;
+    w->vols->ctx = ctx;
+    w->vols->first = w->fp;
+    w->vols->start = w->start;
+    /* The archive flags are in the main header: write it again. */
+    if (w->start < 0 || rk_fseek(w->fp, w->start, SEEK_SET))
+        return RK_E_IO;
+    return w->ops->write_main(w);
+}
+
+int rk_writer_new_naming(const rk_writer *w)
+{
+    return w->format == RK_FORMAT_RAR5;
+}
+
+/*
+ * Return the bytes that the current volume can still take before its
+ * end header, or a very large value for an archive of one file.
+ */
+static uint64_t volume_room(rk_writer *w)
+{
+    long long pos;
+    uint64_t used;
+    if (!w->vols)
+        return (uint64_t)-1;
+    pos = rk_ftell(w->fp);
+    if (pos < 0)
+        return 0;
+    used = (uint64_t)(pos - w->vols->start) + END_ROOM;
+    return used >= w->vols->size ? 0 : w->vols->size - used;
+}
+
+/*
+ * End the current volume and start the next one: write the end header
+ * (more volumes follow), open the next volume and write its signature
+ * and main header.
+ * Returns RK_OK, RK_E_IO if the volume cannot be opened or written.
+ */
+static rk_status next_volume(rk_writer *w)
+{
+    FILE *fp;
+    rk_status st = w->ops->write_end(w);
+    if (st == RK_OK && fflush(w->fp))
+        st = RK_E_IO;
+    if (st != RK_OK)
+        return st;
+    fp = w->vols->fn(w->vols->ctx, w->vol_index + 1);
+    if (!fp)
+        return RK_E_IO;
+    if (w->fp != w->vols->first)
+        fclose(w->fp);
+    w->fp = fp;
+    w->vol_index++;
+    w->vols->start = rk_ftell(fp);
+    if (w->vols->start < 0)
+        return RK_E_IO;
+    return w->ops->write_main(w);
+}
+
 #define ENC_BUF 65536   /* packed bytes encrypted at a time */
 
 /* Return the codec that compresses the files of the archive. */
@@ -109,11 +198,16 @@ static const rk_codec *pack_codec(const rk_writer *w)
 
 /* State for writing one data area and computing the checksums. */
 typedef struct pack_ctx {
-    FILE        *fp;
+    rk_writer   *w;
+    rk_entry    *e;
+    long long    head_pos;  /* position of the header of this part */
+    uint64_t     part_size; /* data bytes in this part */
+    uint32_t     part_crc;  /* CRC32 of the data in this part */
+    rk_blake2sp  part_b2;   /* BLAKE2sp of the data in this part */
+    rk_status    st;        /* error of a volume change */
     rk_cbc      *cbc;       /* set for encrypted data */
     uint8_t      ebuf[ENC_BUF];  /* packed bytes not yet encrypted */
     size_t       elen;
-    uint64_t     written;   /* bytes written to the archive */
     rk_source_fn source;
     void        *source_ctx;
     uint32_t     crc;
@@ -134,16 +228,124 @@ static long pack_source(void *ctx, void *buf, size_t len)
     return got;
 }
 
+/*
+ * Write the header of the current part again, with the part size and
+ * checksums.
+ *   p    - the data state. The stream stays at the end of the data.
+ *   last - nonzero for the last part: it gets the file checksums, which
+ *          the caller set in the entry.
+ */
+static rk_status rewrite_header(pack_ctx *p, int last)
+{
+    rk_writer *w = p->w;
+    rk_entry *e = p->e;
+    long long end_pos = rk_ftell(w->fp);
+    rk_status st;
+
+    e->packed_size = p->part_size;
+    if (!last) {
+        /*
+         * A part that is not the last has the checksum of its packed
+         * (and encrypted) data. With tweaked checksums (RAR 5.0
+         * encryption) the format module leaves it out, because unrar
+         * and 7-Zip check it in different ways (see
+         * docs/format-sources.md).
+         */
+        e->data_crc = p->part_crc;
+        if (e->has_blake2)
+            rk_blake2sp_final(&p->part_b2, e->blake2);
+    }
+    if (end_pos < 0 || rk_fseek(w->fp, p->head_pos, SEEK_SET))
+        return RK_E_IO;
+    st = w->ops->write_entry(w, e);
+    if (st == RK_OK && rk_fseek(w->fp, end_pos, SEEK_SET))
+        st = RK_E_IO;
+    return st;
+}
+
+/*
+ * The volume is full in the middle of a file: end this part, and
+ * start the next part in the next volume.
+ */
+static rk_status split_part(pack_ctx *p)
+{
+    rk_writer *w = p->w;
+    rk_entry *e = p->e;
+    rk_status st;
+
+    e->split |= RK_SPLIT_AFTER;
+    st = rewrite_header(p, 0);
+    if (st == RK_OK)
+        st = next_volume(w);
+    if (st != RK_OK)
+        return st;
+
+    /* The next part: the same header, with zero size and checksums. */
+    e->split = RK_SPLIT_BEFORE;
+    e->data_crc = 0;
+    memset(e->blake2, 0, sizeof e->blake2);
+    p->head_pos = rk_ftell(w->fp);
+    p->part_size = 0;
+    p->part_crc = 0;
+    if (e->has_blake2)
+        rk_blake2sp_init(&p->part_b2);
+    if (p->head_pos < 0)
+        return RK_E_IO;
+    st = w->ops->write_entry(w, e);
+    if (st == RK_OK && volume_room(w) == 0)
+        st = RK_E_ARG;   /* the volume is too small for the header */
+    return st;
+}
+
+/*
+ * Write data bytes to the archive. In a multivolume archive, continue
+ * in the next volume when a volume is full.
+ * Returns 0, or -1 with the error in p->st.
+ */
+static int out_write(pack_ctx *p, const uint8_t *data, size_t len)
+{
+    while (len > 0) {
+        uint64_t room = volume_room(p->w);
+        size_t take;
+        /*
+         * Each part of encrypted data holds whole AES blocks. unrar also
+         * reads parts of other sizes, but 7-Zip does not (see
+         * docs/format-sources.md).
+         */
+        if (p->cbc)
+            room &= ~(uint64_t)15;
+        take = room < len ? (size_t)room : len;
+        if (take == 0) {
+            p->st = split_part(p);
+            if (p->st != RK_OK)
+                return -1;
+            continue;
+        }
+        if (rk_write_all(p->w->fp, data, take) != RK_OK) {
+            p->st = RK_E_IO;
+            return -1;
+        }
+        if (p->w->vols) {
+            p->part_crc = rk_crc32(p->part_crc, data, take);
+            if (p->e->has_blake2)
+                rk_blake2sp_update(&p->part_b2, data, take);
+        }
+        p->part_size += take;
+        data += take;
+        len -= take;
+    }
+    return 0;
+}
+
 /* Encrypt the whole blocks in the buffer and write them. */
 static int pack_flush(pack_ctx *p)
 {
     size_t n = p->elen & ~(size_t)15;
     rk_aes_cbc_encrypt(&p->cbc->aes, p->cbc->iv, p->ebuf, n);
-    if (rk_write_all(p->fp, p->ebuf, n) != RK_OK)
+    if (out_write(p, p->ebuf, n))
         return -1;
     memmove(p->ebuf, p->ebuf + n, p->elen - n);
     p->elen -= n;
-    p->written += n;
     return 0;
 }
 
@@ -152,10 +354,8 @@ static int pack_write(void *ctx, const void *data, size_t len)
 {
     pack_ctx *p = (pack_ctx *)ctx;
     const uint8_t *d = (const uint8_t *)data;
-    if (!p->cbc) {
-        p->written += len;
-        return rk_write_all(p->fp, data, len) == RK_OK ? 0 : -1;
-    }
+    if (!p->cbc)
+        return out_write(p, d, len);
     while (len > 0) {
         size_t take = ENC_BUF - p->elen < len ? ENC_BUF - p->elen : len;
         memcpy(p->ebuf + p->elen, d, take);
@@ -181,13 +381,15 @@ static int pack_finish(pack_ctx *p)
 }
 
 /*
- * Copy the data of one file and compute its checksums.
- *   w      - the writer.
- *   e      - the entry. Receives data_crc and blake2.
- *   source - the file data.
- *   ctx    - passed to source.
+ * Copy the data of one file, compute its checksums, and write its
+ * header again with them.
+ *   w        - the writer.
+ *   e        - the entry. Receives packed_size, data_crc and blake2.
+ *   head_pos - the position of the header that has zero checksums.
+ *   source   - the file data.
+ *   ctx      - passed to source.
  */
-static rk_status copy_data(rk_writer *w, rk_entry *e,
+static rk_status copy_data(rk_writer *w, rk_entry *e, long long head_pos,
                            rk_source_fn source, void *ctx)
 {
     pack_ctx *p = (pack_ctx *)calloc(1, sizeof *p);
@@ -209,7 +411,12 @@ static rk_status copy_data(rk_writer *w, rk_entry *e,
         rk_cbc_init(&cbc, &e->crypt, &k);
         p->cbc = &cbc;
     }
-    p->fp = w->fp;
+    p->w = w;
+    p->e = e;
+    p->head_pos = head_pos;
+    p->st = RK_OK;
+    if (e->has_blake2)
+        rk_blake2sp_init(&p->part_b2);
     p->source = source;
     p->source_ctx = ctx;
     p->use_blake2 = e->has_blake2;
@@ -231,7 +438,8 @@ static rk_status copy_data(rk_writer *w, rk_entry *e,
     st = codec->pack(&args);
     if (st == RK_OK && pack_finish(p))
         st = RK_E_IO;
-    e->packed_size = p->written;
+    if (p->st != RK_OK)
+        st = p->st;   /* the volume error, not the codec's write error */
     if (st == RK_OK) {
         /* RAR 5.0 changes the checksums of encrypted files with the key. */
         int tweak = e->encrypted && e->crypt.tweak;
@@ -241,6 +449,7 @@ static rk_status copy_data(rk_writer *w, rk_entry *e,
             if (tweak)
                 rk_rar5_tweak_hash(&k, e->blake2, e->blake2);
         }
+        st = rewrite_header(p, 1);
     }
     memset(&k, 0, sizeof k);
     free(p);
@@ -250,7 +459,7 @@ static rk_status copy_data(rk_writer *w, rk_entry *e,
 rk_status rk_writer_add(rk_writer *w, rk_entry *e,
                         rk_source_fn source, void *ctx)
 {
-    long long head_pos, end_pos;
+    long long head_pos;
     rk_status st;
 
     if (e->name[0] == 0 || (!e->is_dir && !source))
@@ -319,26 +528,33 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
     }
     w->count++;
 
+    /*
+     * A header is never split. Start a new volume if this one has no
+     * room for the header and some data. The header size is not known
+     * before it is written, so use a high estimate: fixed fields,
+     * encryption records and padding, and the name in UTF-16.
+     */
+    if (w->vols && volume_room(w) < 256 + 2 * strlen(e->name)) {
+        st = next_volume(w);
+        if (st == RK_OK && volume_room(w) < 256 + 2 * strlen(e->name))
+            st = RK_E_ARG;   /* the volume is too small for the header */
+        if (st != RK_OK)
+            return st;
+    }
+
     head_pos = rk_ftell(w->fp);
+    if (head_pos < 0)
+        return RK_E_IO;
     st = w->ops->write_entry(w, e);
     if (st != RK_OK || e->is_dir)
         return st;
 
     /*
      * The checksums are known only after the data is read. The header
-     * above has zero checksums. Copy the data, then write the header
-     * again. Both copies have the same length (see format.h).
+     * above has zero checksums. copy_data writes it again after the
+     * data. Both copies have the same length (see format.h).
      */
-    st = copy_data(w, e, source, ctx);
-    if (st != RK_OK)
-        return st;
-    end_pos = rk_ftell(w->fp);
-    if (head_pos < 0 || end_pos < 0 || rk_fseek(w->fp, head_pos, SEEK_SET))
-        return RK_E_IO;
-    st = w->ops->write_entry(w, e);
-    if (st == RK_OK && rk_fseek(w->fp, end_pos, SEEK_SET))
-        st = RK_E_IO;
-    return st;
+    return copy_data(w, e, head_pos, source, ctx);
 }
 
 rk_status rk_writer_close(rk_writer *w)
@@ -349,9 +565,17 @@ rk_status rk_writer_close(rk_writer *w)
     w->pack_state = NULL;
 
     /* The end header is encrypted too, so wipe the keys after it. */
-    st = w->ops->write_end(w);
+    w->vol_last = 1;
+    st = w->ops ? w->ops->write_end(w) : RK_E_ARG;
     if (st == RK_OK && fflush(w->fp))
         st = RK_E_IO;
+    if (w->vols) {
+        if (w->fp != w->vols->first && fclose(w->fp))
+            st = RK_E_IO;
+        w->fp = w->vols->first;
+        free(w->vols);
+        w->vols = NULL;
+    }
     if (w->password) {
         memset(w->password, 0, strlen(w->password));
         free(w->password);

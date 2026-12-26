@@ -13,11 +13,11 @@ its source.
 These files are not included:
 
 - Archives that contain a GPL program (`test_read_format_rar5_arm.rar`,
-  the libarchive `multiarchive` sets).
+  the libarchive `rar5_multiarchive_solid` set), or programs whose
+  license is not clear (the `rar5_multiarchive` set).
 - Self-extracting archives (`test_read_format_rar5_sfx.exe`,
   `rar3-seektest.sfx`), because they contain the RAR self-extracting
   module, which the RAR license does not let us copy.
-- Multivolume sets, because rarkit does not read them yet.
 
 `expect.txt` gives the expected exit code of `rarkit t` for each file
 (see `docs/usage.md`).

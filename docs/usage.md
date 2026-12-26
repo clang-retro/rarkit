@@ -4,13 +4,19 @@
 
 | Command | Action |
 |---------|--------|
-| `rarkit a [-4] [-b] [-mN] [-s] [-pPW\|-hpPW] archive.rar path...` | Make a new archive. Directories are added with their contents. |
+| `rarkit a [-4] [-b] [-mN] [-s] [-pPW\|-hpPW] [-vSIZE] archive.rar path...` | Make a new archive. Directories are added with their contents. |
 | `rarkit l [-pPW] archive.rar` | List the files. Times are UTC. |
 | `rarkit t [-pPW] archive.rar` | Read each file and compare its checksum. |
 | `rarkit x [-y] [-pPW] archive.rar [dir]` | Extract the files into `dir` (default: the current directory). |
 
 The `l`, `t` and `x` commands find the format of the archive (RAR 1.5
 to 4.x, or RAR 5.0) from its signature.
+
+For a multivolume archive, give the first volume (`name.part1.rar` or
+`name.rar`). rarkit opens the next volumes from the same folder. If you
+give a later volume, rarkit starts there and shows `SKIP` for a file
+that starts in the volume before. In a listing, `Packed` is the size of
+the file data in the first volume of the file.
 
 Options:
 
@@ -32,6 +38,14 @@ Options:
   headers. Put the option in quotes if the password has spaces.
 - `-hpPW`: like `-pPW` with `a`, but rarkit also encrypts the headers.
   Then nobody can list the files without the password.
+- `-vSIZE`: make volumes of at most `SIZE` bytes. Add `k`, `m` or `g`
+  for 1024, 1024² or 1024³ bytes, for example `-v100m`. The smallest
+  size is 4096 bytes. A file can continue from one volume into the next.
+  RAR 5.0 volumes are `name.part1.rar`, `name.part2.rar`, ...
+  `name.part10.rar`. RAR 4.x volumes (`-4`) are `name.rar`, `name.r00`,
+  `name.r01`, ... `name.r99`, `name.s00`, because RAR 2.x and MS-DOS
+  readers need these names. You cannot use `-b` with a password and
+  `-v` together.
 - `-y`: replace files that exist. Without `-y`, rarkit does not change
   files that exist.
 
@@ -83,8 +97,8 @@ rarkit does not extract links. It shows `SKIP` for each link.
   decodes skipped files without output, so `x` and `t` are as slow as a
   full extract.
 - Links show `SKIP`.
-- Multivolume archives and RAR 1.3 (and earlier) archives are not
-  supported.
+- RAR 1.3 (and earlier) archives are not supported.
+- A missing volume is a fatal error (exit code 2).
 - Encryption: RAR 5.0 archives use AES-256, and RAR 4.x archives use
   AES-128 (the RAR 2.9 method). rarkit does not decrypt files from RAR
   2.x and earlier (unpack version below 29). They show `SKIP`.

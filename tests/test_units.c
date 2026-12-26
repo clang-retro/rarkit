@@ -525,6 +525,42 @@ static void test_crypto(void)
     CHECK(same_hex(k.iv, "632d555f44c899d06e7ee165eb4405e0"), "rar3 iv");
 }
 
+/* Volume names: new naming keeps the width of the number; old naming
+   goes from .rar to .r00 ... .r99, .s00, and counts from a later volume. */
+static void test_volume_name(void)
+{
+    static const struct {
+        const char *first;
+        unsigned    index;
+        int         new_naming;
+        const char *want;
+    } t[] = {
+        { "a.part1.rar", 0, 1, "a.part1.rar" },
+        { "a.part1.rar", 1, 1, "a.part2.rar" },
+        { "a.part1.rar", 9, 1, "a.part10.rar" },
+        { "dir.v2/a.part01.rar", 10, 1, "dir.v2/a.part11.rar" },
+        { "a.part001.RAR", 99, 1, "a.part100.RAR" },
+        { "a.rar", 0, 0, "a.rar" },
+        { "a.rar", 1, 0, "a.r00" },
+        { "a.rar", 100, 0, "a.r99" },
+        { "a.rar", 101, 0, "a.s00" },
+        { "A.RAR", 2, 0, "A.R01" },
+        { "a.r05", 1, 0, "a.r06" },
+        { "a.r99", 1, 0, "a.s00" },
+    };
+    char out[64];
+    unsigned i;
+    for (i = 0; i < sizeof t / sizeof t[0]; i++) {
+        CHECK(rk_volume_name(t[i].first, t[i].index, t[i].new_naming, out,
+                             sizeof out) == RK_OK &&
+              strcmp(out, t[i].want) == 0, t[i].want);
+    }
+    CHECK(rk_volume_name("a.rar", 1, 1, out, sizeof out) == RK_E_ARG,
+          "new naming needs a number");
+    CHECK(rk_volume_name("a.part1.rar", 1, 1, out, 8) == RK_E_ARG,
+          "volume name buffer too small");
+}
+
 int main(void)
 {
     test_vint();
@@ -532,6 +568,7 @@ int main(void)
     test_crc32();
     test_blake2sp();
     test_crypto();
+    test_volume_name();
     test_huff_lengths();
     test_pack();
     test_solid();

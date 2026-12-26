@@ -400,6 +400,7 @@ static rk_status rar4_read_main(rk_reader *r)
     r->archive_flags = flags;
     r->solid = (flags & RK4_MHD_SOLID) != 0;
     r->volume = (flags & RK4_MHD_VOLUME) != 0;
+    r->new_naming = (flags & RK4_MHD_NEWNAMING) != 0;
     /* A larger header holds an old style comment; it is skipped. */
     r->next_block += size;
 
@@ -501,7 +502,8 @@ static rk_status parse_file_header(rk_reader *r, long long data_pos,
             memcpy(e->crypt.salt, h + salt_pos, RK_RAR3_SALT_LEN);
         }
     }
-    e->split = (flags & (RK4_LHD_SPLIT_BEFORE | RK4_LHD_SPLIT_AFTER)) != 0;
+    e->split = ((flags & RK4_LHD_SPLIT_BEFORE) ? RK_SPLIT_BEFORE : 0) |
+               ((flags & RK4_LHD_SPLIT_AFTER) ? RK_SPLIT_AFTER : 0);
     if (e->method == 0)
         strcpy(e->method_text, "store");
     else
@@ -528,6 +530,7 @@ static rk_status rar4_read_entry(rk_reader *r, rk_entry *e)
         type = h[2];
         flags = get16(h + 3);
         if (type == RK4_HEAD_ENDARC) {
+            r->next_volume = (flags & RK4_EARC_NEXT_VOLUME) != 0;
             free(h);
             return RK_EOF;   /* data after this block is not archive data */
         }
@@ -593,6 +596,8 @@ static rk_status rar4_write_main(rk_writer *w)
     memset(h, 0, sizeof h);
     h[2] = RK4_HEAD_MAIN;
     put16(h + 3, (w->solid ? RK4_MHD_SOLID : 0) |      /* flags */
+                 (w->vols ? RK4_MHD_VOLUME : 0) |
+                 (w->vols && w->vol_index == 0 ? RK4_MHD_FIRSTVOL : 0) |
                  (w->head_cbc ? RK4_MHD_PASSWORD : 0));
     put16(h + 5, RK4_MAIN_SIZE);     /* RESERVED1 and RESERVED2 are 0 */
     put16(h, head_crc(h + 2, RK4_MAIN_SIZE - 2));
@@ -638,6 +643,10 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
         flags |= (unsigned)RK_COMP_DICTLOG(e->priv) << 5;   /* 64 KB << n */
     if (e->solid)
         flags |= RK4_LHD_SOLID;
+    if (e->split & RK_SPLIT_BEFORE)
+        flags |= RK4_LHD_SPLIT_BEFORE;
+    if (e->split & RK_SPLIT_AFTER)
+        flags |= RK4_LHD_SPLIT_AFTER;
     if (e->encrypted)
         flags |= RK4_LHD_PASSWORD | RK4_LHD_SALT;
     if (large)
@@ -679,12 +688,20 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
 /* Write the end of archive block (see RK4_HEAD_ENDARC). */
 static rk_status rar4_write_end(rk_writer *w)
 {
-    uint8_t h[RK4_BASE_SIZE];
+    /* A volume adds its number (2 bytes), and the flag for more volumes. */
+    uint8_t h[RK4_BASE_SIZE + 2] = { 0 };
+    unsigned flags = RK4_HFL_SKIP_IF_UNKNOWN;
+    unsigned size = RK4_BASE_SIZE;
+    if (w->vols) {
+        flags |= RK4_EARC_VOLNUMBER | (w->vol_last ? 0 : RK4_EARC_NEXT_VOLUME);
+        put16(h + RK4_BASE_SIZE, w->vol_index);
+        size += 2;
+    }
     h[2] = RK4_HEAD_ENDARC;
-    put16(h + 3, RK4_HFL_SKIP_IF_UNKNOWN);
-    put16(h + 5, RK4_BASE_SIZE);
-    put16(h, head_crc(h + 2, RK4_BASE_SIZE - 2));
-    return write_head(w, h, sizeof h);
+    put16(h + 3, flags);
+    put16(h + 5, size);
+    put16(h, head_crc(h + 2, size - 2));
+    return write_head(w, h, size);
 }
 
 const rk_format_ops rk_rar4_ops = {

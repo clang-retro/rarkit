@@ -86,3 +86,9 @@ rarfile/rar5-psw-blake.rar 11
 rarfile/rar5-psw-blake.rar 0 password
 rarfile/rar5-psw-blake.rar 11 wrong
 rarfile/rar202-comment-psw.rar 1
+rarfile/rar3-vols.part1.rar 0
+rarfile/rar3-vols.part2.rar 1
+rarfile/rar5-vols.part1.rar 0
+rarfile/rar5-vols.part3.rar 1
+libarchive/test_read_format_rar_multivolume.part0001.rar 0
+libarchive/test_read_format_rar_multivolume.part0003.rar 1
