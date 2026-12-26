@@ -22,6 +22,10 @@ extern "C" {
  */
 uint32_t rk_crc32(uint32_t crc, const void *data, size_t len);
 
+/* Return the 256-entry CRC32 byte table (the CRC of each byte value,
+   without the start and end inversions). The old RAR ciphers use it. */
+const uint32_t *rk_crc32_table(void);
+
 /* The BLAKE2s state for one tree node. */
 typedef struct rk_blake2s {
     uint32_t h[8];       /* chain value */

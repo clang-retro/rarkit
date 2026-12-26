@@ -81,4 +81,37 @@ typedef struct rk_cbc {
 /* Start CBC with the keys of an entry. */
 void rk_cbc_init(rk_cbc *c, const rk_crypt *info, const rk_keys *k);
 
+/*
+ * The cipher of the data of one entry: AES-CBC, or one of the old RAR
+ * ciphers (oldcrypt.c). The old ciphers make their keys from the
+ * password only.
+ */
+typedef struct rk_cipher {
+    unsigned method;        /* RK_CRYPT_* */
+    unsigned block;         /* 16 (AES), or 1 (RAR 1.3 and 1.5 streams) */
+    union {
+        rk_cbc   cbc;
+        uint8_t  k13[3];
+        uint16_t k15[4];
+    } u;
+} rk_cipher;
+
+/* Return nonzero if rk_cipher_init can start the method. */
+int rk_cipher_supported(unsigned method);
+
+/*
+ * Start the cipher of an entry.
+ *   c    - receives the state.
+ *   info - the encryption record of the entry.
+ *   k    - the keys from rk_crypt_keys (AES only).
+ *   pw   - the password (old ciphers only).
+ * Returns RK_OK, or RK_E_UNSUPPORTED for a method that rarkit cannot use.
+ */
+rk_status rk_cipher_init(rk_cipher *c, const rk_crypt *info,
+                         const rk_keys *k, const char *pw);
+
+/* Decrypt or encrypt data in place. For AES, n is a multiple of 16. */
+void rk_cipher_decrypt(rk_cipher *c, uint8_t *buf, size_t n);
+void rk_cipher_encrypt(rk_cipher *c, uint8_t *buf, size_t n);
+
 #endif

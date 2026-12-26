@@ -23,6 +23,7 @@ add_library(rarkit
   src/crypto.c
   src/lzpack.c
   src/lzenc.c
+  src/oldcrypt.c
   src/pack_rar15.c
   src/pack_rar2.c
   src/rar15_model.c

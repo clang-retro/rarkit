@@ -46,7 +46,8 @@ static int usage(void)
           "  -4  write the RAR 1.5 to 4.x format, not RAR 5.0\n"
           "  -2  as -4, but compress with the RAR 2.0 algorithm, which\n"
           "      RAR 2.x can extract (no password)\n"
-          "  -15 as -2, but with the RAR 1.5 algorithm, for RAR 1.5\n"
+          "  -15 as -2, but with the RAR 1.5 algorithm, for RAR 1.5;\n"
+          "      -p uses the weak RAR 1.5 cipher\n"
           "  -b  store BLAKE2sp checksums, not CRC32 (RAR 5.0 only)\n"
           "  -mN compression level: 0 store, 1 fastest to 5 smallest,\n"
           "      3 if not given\n"
@@ -364,8 +365,12 @@ static int cmd_add(int argc, char **argv)
         fputs("rarkit: -b needs the RAR 5.0 format\n", stderr);
         return EXIT_USAGE;
     }
-    if (version && password) {
-        fputs("rarkit: -2 and -15 cannot be used with a password\n", stderr);
+    if (version == RK4_UNP_VER_LZ20 && password) {
+        fputs("rarkit: -2 cannot be used with a password\n", stderr);
+        return EXIT_USAGE;
+    }
+    if (version == RK4_UNP_VER_LZ15 && headers) {
+        fputs("rarkit: -15 cannot encrypt headers (use -p)\n", stderr);
         return EXIT_USAGE;
     }
     if (hash == RK_HASH_BLAKE2 && password && volume_size) {

@@ -11,6 +11,9 @@
 # with each outside reader that is installed (bsdtar, 7z, unrar). Each
 # extracted tree must be equal to the source tree.
 #
+# 7-Zip does not support the RAR 1.5 cipher; unrar checks it with the
+# stored mode (enc15s).
+#
 # bsdtar cannot read solid RAR 4.x archives, encrypted archives, or the
 # RAR 2.0 and 1.5 algorithms (also from WinRAR), and its command line
 # cannot read volumes, so it does not read those modes. libarchive 3.7.2 also gives CRC errors for RAR 4.x files larger
@@ -80,7 +83,7 @@ fi
 PW="P$(printf '\303\244')ssw0rd"
 
 for mode in store m1 m3 solid blake2 rar4 rar4m3 rar4solid \
-            rar20 rar20solid rar15 rar15solid enc5 enc5h enc4 enc4h vol5 vol5enc vol4 vol4enc; do
+            rar20 rar20solid rar15 rar15solid enc15 enc15s enc5 enc5h enc4 enc4h vol5 vol5enc vol4 vol4enc; do
     case $mode in
         store)  flag="-m0" ;;
         m1)     flag="-m1" ;;
@@ -94,6 +97,8 @@ for mode in store m1 m3 solid blake2 rar4 rar4m3 rar4solid \
         rar20solid) flag="-2 -s -m5" ;;
         rar15)  flag="-15 -m3" ;;
         rar15solid) flag="-15 -s -m5" ;;
+        enc15)  flag="-15 -m3 -p$PW" ;;
+        enc15s) flag="-15 -m0 -p$PW" ;;
         enc5)   flag="-m3 -p$PW" ;;
         enc5h)  flag="-s -m3 -hp$PW" ;;
         enc4)   flag="-4 -m3 -p$PW" ;;
@@ -104,7 +109,7 @@ for mode in store m1 m3 solid blake2 rar4 rar4m3 rar4solid \
         vol4enc) flag="-4 -m3 -p$PW -v64k" ;;
     esac
     stored=0
-    case $mode in store|rar4|enc4h|vol4) stored=1 ;; esac
+    case $mode in store|rar4|enc4h|vol4|enc15s) stored=1 ;; esac
     pw=""
     case $mode in enc*|volenc*|*enc) pw="-p$PW" ;; esac
 
@@ -142,7 +147,10 @@ for mode in store m1 m3 solid blake2 rar4 rar4m3 rar4solid \
         [ $rc -eq 0 ] && { same_tree src "bsdtar-$mode" || rc=1; }
         check "$mode: bsdtar extract" $rc
     fi
-    if command -v 7z >/dev/null 2>&1 && { [ $stored -eq 1 ] || [ $seven_rar -eq 1 ]; }; then
+    # 7-Zip does not support the RAR 1.5 cipher.
+    case $mode in enc15*) seven=0 ;; *) seven=1 ;; esac
+    if command -v 7z >/dev/null 2>&1 && [ $seven -eq 1 ] &&
+       { [ $stored -eq 1 ] || [ $seven_rar -eq 1 ]; }; then
         rm -rf "7z-$mode"; mkdir "7z-$mode"
         rc=0; 7z x -y ${pw:+"$pw"} -o"7z-$mode" "$arc" >/dev/null || rc=$?
         [ $rc -eq 0 ] && { same_tree src "7z-$mode" || rc=1; }

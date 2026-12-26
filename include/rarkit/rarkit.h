@@ -54,7 +54,10 @@ enum {
     RK_CRYPT_NONE   = 0,
     RK_CRYPT_AES256 = 1,   /* RAR 5.0 */
     RK_CRYPT_AES128 = 2,   /* RAR 3.x and 4.x */
-    RK_CRYPT_OLD    = 3    /* RAR 1.5 and 2.0 ciphers: not supported */
+    RK_CRYPT_OLD    = 3,   /* an unknown cipher: not supported */
+    RK_CRYPT_RAR13  = 4,   /* RAR 1.3 (unpack version 13) */
+    RK_CRYPT_RAR15  = 5,   /* RAR 1.5 (unpack version 15) */
+    RK_CRYPT_RAR20  = 6    /* RAR 2.0 (unpack versions 20 and 26) */
 };
 
 /* Bits of rk_entry.split. */

@@ -39,6 +39,13 @@ static void crc32_make_table(void)
     crc_table_ready = 1;
 }
 
+const uint32_t *rk_crc32_table(void)
+{
+    if (!crc_table_ready)
+        crc32_make_table();
+    return crc_table[0];
+}
+
 uint32_t rk_crc32(uint32_t crc, const void *data, size_t len)
 {
     const uint8_t *p = (const uint8_t *)data;

@@ -253,6 +253,8 @@ rk_status rk_reader_keys(rk_reader *r, const rk_crypt *info, rk_keys *k)
     rk_status st;
     if (!r->password)
         return RK_E_PASSWORD;
+    if (info->method != RK_CRYPT_AES256 && info->method != RK_CRYPT_AES128)
+        return RK_OK;   /* the old ciphers use the password itself */
     if (!r->keys) {
         r->keys = (rk_keycache *)calloc(1, sizeof *r->keys);
         if (!r->keys)
@@ -375,7 +377,7 @@ typedef struct unpack_ctx {
     rk_entry    *part;
     uint32_t     part_crc; /* CRC32 of the packed data of this part */
     const rk_keys *keys;   /* the file keys, for tweaked checksums */
-    rk_cbc      *cbc;      /* set for encrypted data */
+    rk_cipher   *cipher;   /* set for encrypted data */
     uint8_t      dbuf[DEC_BUF];  /* decrypted bytes */
     size_t       dlen, dpos;
     rk_sink_fn   sink;
@@ -459,12 +461,13 @@ static long raw_read(unpack_ctx *u, void *buf, size_t len)
 
 /*
  * Give packed bytes to the codec. Encrypted data is read and decrypted
- * in whole 16-byte blocks; the data area size is a multiple of 16.
+ * in whole cipher blocks; with AES, the data area size is a multiple
+ * of 16.
  */
 static long unpack_read(void *ctx, void *buf, size_t len)
 {
     unpack_ctx *u = (unpack_ctx *)ctx;
-    if (!u->cbc)
+    if (!u->cipher)
         return raw_read(u, buf, len);
     if (u->dpos == u->dlen) {
         size_t got = 0;
@@ -476,10 +479,10 @@ static long unpack_read(void *ctx, void *buf, size_t len)
                 break;
             got += (size_t)n;
         }
-        got &= ~(size_t)15;   /* a partial block is damaged data: drop it */
+        got -= got % u->cipher->block;   /* a part block is damaged: drop it */
         if (got == 0)
             return 0;
-        rk_aes_cbc_decrypt(&u->cbc->aes, u->cbc->iv, u->dbuf, got);
+        rk_cipher_decrypt(u->cipher, u->dbuf, got);
         u->dlen = got;
         u->dpos = 0;
     }
@@ -506,7 +509,7 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
     unpack_ctx *u;
     const rk_codec *codec;
     rk_keys keys;
-    rk_cbc cbc;
+    rk_cipher cipher;
     rk_status st;
 
     /* This entry is now unpacked; rk_reader_next need not do it. */
@@ -519,13 +522,13 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
         ((e->split & RK_SPLIT_AFTER) && (!r->vols || !r->vols->fn)))
         return RK_E_UNSUPPORTED;
     if (e->encrypted) {
-        if (e->crypt.method != RK_CRYPT_AES256 &&
-            e->crypt.method != RK_CRYPT_AES128)
+        if (!rk_cipher_supported(e->crypt.method))
             return RK_E_UNSUPPORTED;
         st = rk_reader_keys(r, &e->crypt, &keys);
+        if (st == RK_OK)
+            st = rk_cipher_init(&cipher, &e->crypt, &keys, r->password);
         if (st != RK_OK)
             return st;
-        rk_cbc_init(&cbc, &e->crypt, &keys);
     }
     codec = rk_codec_find(e);
     if (!codec)
@@ -554,7 +557,7 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
     u->left = e->packed_size;
     u->sink = sink;
     u->sink_ctx = ctx;
-    u->cbc = e->encrypted ? &cbc : NULL;
+    u->cipher = e->encrypted ? &cipher : NULL;
     u->use_blake2 = e->has_blake2;
     if (u->use_blake2)
         rk_blake2sp_init(&u->b2);
@@ -606,6 +609,8 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
         st = RK_E_PASSWORD;
     if (e->encrypted)
         memset(&keys, 0, sizeof keys);
+    if (e->encrypted)
+        memset(&cipher, 0, sizeof cipher);
     free(u->part);
     free(u);
     return st;

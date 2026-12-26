@@ -495,7 +495,10 @@ static rk_status parse_file_header(rk_reader *r, long long data_pos,
          * name. Older versions use other ciphers.
          */
         unsigned salt_pos = name_pos + name_size;
-        e->crypt.method = RK_CRYPT_OLD;
+        e->crypt.method = e->version == 13 ? RK_CRYPT_RAR13
+                        : e->version == 15 ? RK_CRYPT_RAR15
+                        : e->version == 20 || e->version == 26 ? RK_CRYPT_RAR20
+                        : RK_CRYPT_OLD;
         if (e->version >= 29 && (flags & RK4_LHD_SALT) &&
             salt_pos + RK_RAR3_SALT_LEN <= size) {
             e->crypt.method = RK_CRYPT_AES128;
@@ -625,7 +628,9 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     int large = e->unpacked_size >
                 (e->method || e->encrypted ? 0xE0000000u : 0xFFFFFFFFu);
     size_t name_pos = RK4_FILE_SIZE + (large ? 8 : 0);
-    size_t size = name_pos + name_len + (e->encrypted ? RK_RAR3_SALT_LEN : 0);
+    /* Only the AES cipher of RAR 2.9 has a salt. */
+    int salt = e->encrypted && e->crypt.method == RK_CRYPT_AES128;
+    size_t size = name_pos + name_len + (salt ? RK_RAR3_SALT_LEN : 0);
     unsigned flags = RK4_HFL_LONG_BLOCK;
     uint8_t *h;
     rk_status st;
@@ -648,7 +653,7 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     if (e->split & RK_SPLIT_AFTER)
         flags |= RK4_LHD_SPLIT_AFTER;
     if (e->encrypted)
-        flags |= RK4_LHD_PASSWORD | RK4_LHD_SALT;
+        flags |= RK4_LHD_PASSWORD | (salt ? RK4_LHD_SALT : 0);
     if (large)
         flags |= RK4_LHD_LARGE;
     if (!is_ascii(e->name))
@@ -666,8 +671,9 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     rk_store_le32(h + 16, e->data_crc);
     rk_store_le32(h + 20, unix_to_dos(e->has_mtime ? e->mtime : 0));
     /* RAR 2.9 is also the version of the AES encryption. */
-    h[24] = (uint8_t)(e->encrypted ? RK4_UNP_VER_LZ29
-                      : e->method ? w->version : RK4_UNP_VER_WRITE);
+    h[24] = (uint8_t)(e->encrypted && salt ? RK4_UNP_VER_LZ29
+                      : e->method || e->encrypted ? w->version
+                      : RK4_UNP_VER_WRITE);
     h[25] = (uint8_t)(RK4_METHOD_STORE + e->method);
     put16(h + 26, (unsigned)name_len);
     rk_store_le32(h + 28, (uint32_t)e->attributes);
@@ -677,7 +683,7 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     }
     for (i = 0; i < name_len; i++)
         h[name_pos + i] = (uint8_t)(e->name[i] == '/' ? '\\' : e->name[i]);
-    if (e->encrypted)
+    if (salt)
         memcpy(h + name_pos + name_len, e->crypt.salt, RK_RAR3_SALT_LEN);
 
     put16(h, head_crc(h + 2, size - 2));
