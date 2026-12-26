@@ -20,6 +20,7 @@ extern "C" {
 
 /* Archive formats. */
 typedef enum rk_format {
+    RK_FORMAT_RAR13 = 3,  /* RAR 1.3 and 1.4 layout (read only) */
     RK_FORMAT_RAR4 = 4,   /* RAR 1.5 to 4.x layout */
     RK_FORMAT_RAR5 = 5    /* RAR 5.0 layout */
 } rk_format;
@@ -101,7 +102,8 @@ typedef struct rk_entry {
     char      method_text[16];   /* short text for listings, e.g. "m3" */
 
     int       has_crc;
-    uint32_t  data_crc;
+    uint32_t  data_crc;          /* CRC32, or the RAR 1.3 checksum */
+    int       has_sum16;         /* data_crc is the 16-bit RAR 1.3 checksum */
     int       has_blake2;
     uint8_t   blake2[32];
 
@@ -139,6 +141,7 @@ typedef struct rk_reader {
     const struct rk_codec       *state_codec;
     void                        *codec_state;
     rk_entry                    *skipped;   /* last entry, not yet unpacked */
+    unsigned long                entries;   /* entries read (RAR 1.3 solid) */
 
     /* Encryption (internal). */
     char                        *password;  /* NULL if none was given */

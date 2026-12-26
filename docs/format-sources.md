@@ -229,7 +229,23 @@ coder. These facts come from the AI assistant's own knowledge (source
 | Names that are not UTF-8 use code page 437 | `src/rar4.c` | Assumption: the usual MS-DOS character set. Not in T4 |
 | Code page 437 to Unicode table | `src/rar4.c` | S: IBM code page 437, table made with Python's `cp437` codec |
 
-## Encryption
+## RAR 1.3 and 1.4
+
+The RAR 1.3 technote is not available. No RAR 1.3 archives from the
+wild were found. The layout below was found with unrar 7.12 on stored
+archives that we made by hand (the rules permit unrar on stored data).
+`tests/make_rar13.c` writes the same archives for the tests.
+
+| Fact | Code | Source |
+|------|------|--------|
+| The archive starts with the signature `52 45 7E 5E` ("RE~^"), at offset 0 only | `src/rar4.c` | A; O: unrar 7.12 |
+| Main header after the signature: HeadSize (2, counted from the signature, with the comment), flags (1). Flag 0x01 volume, 0x02 comment, 0x08 solid. With flag 0x02, a 2-byte length and the comment follow | `src/rar4.c` | A; O: unrar 7.12 (the solid flag is not checked) |
+| File header: PackSize (4), UnpSize (4), checksum (2), HeadSize (2, with the comment), DOS time (4), attributes (1), flags (1), UnpVer (1), NameSize (1), Method (1), then the name. The data starts HeadSize bytes after the header start | `src/rar4.c` | A; O: unrar 7.12 |
+| File flags: 0x01 continued from the last volume, 0x02 continued in the next volume, 0x04 encrypted, 0x08 comment | `src/rar4.c` | A; O: unrar 7.12 for 0x04 and 0x08 |
+| UnpVer 2 means RAR 1.3 compression; other values mean RAR 1.0. Method 0 means stored. unrar shows such an archive as "RAR 1.4", "v13 -m0" | `src/rar4.c` | A; O: `unrar lt` |
+| The checksum is 16 bits, starting at 0: for each byte, add the byte, then turn the sum left by 1 bit | `src/checksum.c`, `rk_sum16` | A; O: unrar 7.12 accepts correct values and reports a changed byte |
+| RAR 1.3 compression is the RAR 1.5 algorithm | `src/codec_rar15.c` | A; not checked: no compressed RAR 1.3 archive from the wild |
+
 
 The test archives with a known password are in `tests/corpus`:
 `rarfile/rar5-psw.rar`, `rar5-hpsw.rar`, `rar5-psw-blake.rar`,
@@ -256,7 +272,11 @@ correct.
 | HMAC | `src/crypto.c` | S: RFC 2104 |
 | PBKDF2 | `src/crypto.c` | S: RFC 8018 |
 | AES and CBC | `src/crypto.c` | S: FIPS 197, NIST SP 800-38A |
-| The RAR 1.5 to 2.0 ciphers (unpack versions below 29) are not supported | `src/rar4.c` | Decision; `rar202-comment-psw.rar` shows `SKIP` |
+| The cipher follows the unpack version: 13 is the RAR 1.3 cipher, 15 the RAR 1.5 cipher, 20 and 26 the RAR 2.0 cipher, 29 and later AES-128. Only AES files have a salt | `src/rar4.c` | A; the AES row is corpus |
+| RAR 1.3 cipher: 3 key bytes start at 0. For each password byte b: k0 += b, k1 ^= b, k2 += b, then k2 is turned left by 1 bit. For each data byte: k1 += k2, k0 += k1, and the reader subtracts k0 from the byte (the writer adds it) | `src/oldcrypt.c` | A; O: unrar 7.12 tests stored archives that `tests/make_rar13.c` encrypts (`tests/rar13.sh`) |
+| RAR 1.5 cipher: c is the CRC32 of the password, inverted. k0 = low 16 bits of c, k1 = high 16 bits, k2 = k3 = 0. For each password byte b: k2 ^= b ^ T[b], k3 += b + (T[b] >> 16), where T is the CRC32 table. For each data byte: k0 += 0x1234; v = T[(k0 & 0x1FE) >> 1]; k1 ^= v; k2 -= v >> 16; k0 ^= k2; k3 = ror16(ror16(k3, 1) ^ k1, 1); k0 ^= k3; the byte is XORed with the high byte of k0 (16-bit values) | `src/oldcrypt.c` | A; O: unrar 7.12 decrypts stored archives that rarkit encrypts (`tests/roundtrip.sh`, mode enc15s), also with a UTF-8 password |
+| 7-Zip 25.01 does not support the RAR 1.5 cipher ("Unsupported Method") | `tests/roundtrip.sh` | O |
+| The RAR 2.0 cipher (unpack versions 20 and 26) is not supported. Its 256-byte substitution table was not found in a published description that is not code | `src/oldcrypt.c` | Decision; `rar202-comment-psw.rar` shows `SKIP` |
 | 7-Zip 25.01 extracts rarkit archives made with `-p` and `-hp` in both formats, and detects a wrong password | `tests/roundtrip.sh` | O: modes enc5, enc5h, enc4, enc4h |
 | A RAR 4.x archive has no check value, so a wrong password gives bad data. rarkit reports a checksum or data error in an encrypted RAR 4.x file as a password error | `src/reader.c` | Decision |
 | A wrong password on an empty RAR 4.x file gives no error, because there is no data to check | `tests/corpus/expect.txt` | O: `rar3-comment-psw.rar` with `-pwrong` |

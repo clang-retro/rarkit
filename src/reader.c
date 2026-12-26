@@ -19,7 +19,9 @@
 #define DEC_BUF 65536   /* decrypted bytes read at a time */
 
 /* The formats, in the order the signature search tests them. */
-static const rk_format_ops *const formats[] = { &rk_rar5_ops, &rk_rar4_ops };
+static const rk_format_ops *const formats[] = {
+    &rk_rar5_ops, &rk_rar4_ops, &rk_rar13_ops
+};
 
 const char *rk_strerror(rk_status st)
 {
@@ -47,12 +49,15 @@ rk_status rk_write_all(FILE *fp, const void *data, size_t len)
  * Return the format whose signature starts at p, or NULL.
  *   p     - the bytes.
  *   avail - the number of bytes at p.
+ *   pos   - the file position of p.
  */
-static const rk_format_ops *match_signature(const uint8_t *p, size_t avail)
+static const rk_format_ops *match_signature(const uint8_t *p, size_t avail,
+                                            long long pos)
 {
     size_t i;
     for (i = 0; i < sizeof formats / sizeof formats[0]; i++)
         if (avail >= formats[i]->sig_len &&
+            (pos == 0 || !formats[i]->at_start_only) &&
             memcmp(p, formats[i]->sig, formats[i]->sig_len) == 0)
             return formats[i];
     return NULL;
@@ -83,7 +88,8 @@ static rk_status find_signature(rk_reader *r)
          */
         size_t limit = got ? (total > KEEP ? total - KEEP : 0) : total;
         for (i = 0; i < limit; i++) {
-            const rk_format_ops *f = match_signature(buf + i, total - i);
+            const rk_format_ops *f = match_signature(buf + i, total - i,
+                                                     base + (long long)i);
             if (f) {
                 r->ops = f;
                 r->format = f->format;
@@ -383,6 +389,7 @@ typedef struct unpack_ctx {
     rk_sink_fn   sink;
     void        *sink_ctx;
     uint32_t     crc;
+    unsigned     sum16;    /* RAR 1.3 checksum */
     int          use_blake2;
     rk_blake2sp  b2;
 } unpack_ctx;
@@ -497,7 +504,10 @@ static long unpack_read(void *ctx, void *buf, size_t len)
 static int unpack_sink(void *ctx, const void *data, size_t len)
 {
     unpack_ctx *u = (unpack_ctx *)ctx;
-    u->crc = rk_crc32(u->crc, data, len);
+    if (u->part->has_sum16)
+        u->sum16 = rk_sum16(u->sum16, data, len);
+    else
+        u->crc = rk_crc32(u->crc, data, len);
     if (u->use_blake2)
         rk_blake2sp_update(&u->b2, data, len);
     return u->sink ? u->sink(u->sink_ctx, data, len) : 0;
@@ -586,6 +596,8 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
      * the stored checksums are changed with the key. A wrong password
      * without a check value shows here, as a checksum error.
      */
+    if (st == RK_OK && e->has_sum16 && u->sum16 != e->data_crc)
+        st = RK_E_CRC;
     if (st == RK_OK && e->has_crc) {
         uint32_t crc = e->encrypted && e->crypt.tweak
                      ? rk_rar5_tweak_crc(&keys, u->crc) : u->crc;

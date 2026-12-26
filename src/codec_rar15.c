@@ -248,10 +248,15 @@ static rk_status step(bitin *b, rar15_state *s)
     return short_lz(b, s);
 }
 
-/* Accept RAR 1.5 to 4.x entries with unpack version 15. */
+/*
+ * Accept entries with unpack version 15, and RAR 1.3 entries (version 13),
+ * which rarkit unpacks with the same algorithm (source A, not checked:
+ * see docs/format-sources.md).
+ */
 static int rar15_accepts(const rk_entry *e)
 {
-    return e->format == RK_FORMAT_RAR4 && e->method != 0 && e->version == 15;
+    return e->format == RK_FORMAT_RAR4 && e->method != 0 &&
+           (e->version == 15 || e->version == 13);
 }
 
 /* Unpack one entry. Decoding stops at the unpacked size. */

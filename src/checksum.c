@@ -39,6 +39,16 @@ static void crc32_make_table(void)
     crc_table_ready = 1;
 }
 
+unsigned rk_sum16(unsigned sum, const void *data, size_t len)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    while (len--) {
+        sum = (sum + *p++) & 0xFFFF;
+        sum = ((sum << 1) | (sum >> 15)) & 0xFFFF;
+    }
+    return sum;
+}
+
 const uint32_t *rk_crc32_table(void)
 {
     if (!crc_table_ready)

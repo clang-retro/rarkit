@@ -32,8 +32,9 @@ Options:
   dictionary), which RAR 2.x and later can read. Cannot be used with a
   password.
 - `-15`: like `-4`, but compress with the RAR 1.5 algorithm (64 KB
-  dictionary), which RAR 1.5 and later can read. Cannot be used with a
-  password. bsdtar cannot read the `-2` and `-15` algorithms; 7-Zip can.
+  dictionary), which RAR 1.5 and later can read. With `-p`, rarkit uses
+  the RAR 1.5 cipher. This cipher is weak: do not use it to keep data
+  safe. Cannot be used with `-hp`. bsdtar cannot read the `-2` and `-15` algorithms; 7-Zip can.
 - `-s`: make a solid archive. All files share one dictionary, so many
   similar files (for example source code) give a much smaller archive.
   To extract one file, a reader must decompress the files before it.
@@ -103,11 +104,14 @@ rarkit does not extract links. It shows `SKIP` for each link.
   decodes skipped files without output, so `x` and `t` are as slow as a
   full extract.
 - Links show `SKIP`.
-- RAR 1.3 (and earlier) archives are not supported.
+- rarkit reads RAR 1.3 and 1.4 archives (signature `RE~^`), but does not
+  write them. It does not read the volumes of this format.
 - A missing volume is a fatal error (exit code 2).
 - Encryption: RAR 5.0 archives use AES-256, and RAR 4.x archives use
-  AES-128 (the RAR 2.9 method). rarkit does not decrypt files from RAR
-  2.x and earlier (unpack version below 29). They show `SKIP`.
+  AES-128 (the RAR 2.9 method). rarkit also decrypts files that use the
+  RAR 1.3 and RAR 1.5 ciphers, and encrypts with the RAR 1.5 cipher
+  (`-15 -p`). It does not decrypt the RAR 2.0 cipher (unpack versions 20
+  to 26). These files show `SKIP`.
 - A RAR 5.0 archive has a password check value, so rarkit knows at once
   that a password is wrong. A RAR 4.x archive has no check value. A
   wrong password then shows as bad data, and rarkit reports it as

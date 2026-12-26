@@ -49,8 +49,13 @@ typedef struct rk_format_ops {
 
     /* Write the end of the archive, if the format has one. */
     rk_status (*write_end)(rk_writer *w);
+
+    /* Nonzero if the signature is valid only at the start of the file:
+       it is short, so it can also be in the code of an SFX program. */
+    int at_start_only;
 } rk_format_ops;
 
+extern const rk_format_ops rk_rar13_ops;
 extern const rk_format_ops rk_rar4_ops;
 extern const rk_format_ops rk_rar5_ops;
 

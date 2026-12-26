@@ -84,6 +84,16 @@ The window is the dictionary size, but smaller for a small file in an
 archive that is not solid. A big file gets at least 8 MB, so that a
 4 MB filter range fits. Each buffer comes from `malloc`.
 
+### RAR 1.3 archives
+
+RAR 1.3 and 1.4 archives have their own layout (signature `RE~^`), in
+`src/rar4.c` beside the RAR 4.x module (`rk_rar13_ops`). Its entries
+look like RAR 4.x entries to the rest of the library. The checksum is a
+16-bit sum, so `rk_entry.has_sum16` tells the reader to use `rk_sum16`
+in place of CRC32. The reader looks for this signature only at the start
+of the file (`at_start_only`), because the 4 bytes can occur in other
+data.
+
 ### RAR 1.5 and 2.0 decoders
 
 `codec_rar15.c` has no stored tables. Fixed prefix codes give positions
@@ -321,8 +331,17 @@ tables. `src/rarcrypt.c` makes the RAR keys from a password:
 |--------|--------------|--------|
 | RAR 5.0 | PBKDF2-HMAC-SHA256, 2^15 iterations when rarkit writes (the archive gives the count when rarkit reads, at most 2^24) | AES-256 CBC |
 | RAR 4.x (unpack version 29) | 2^18 rounds of SHA-1 over the UTF-16 password and the salt | AES-128 CBC |
+| RAR 1.5 to 2.0 (unpack version 15) | CRC32 of the password, then the CRC32 table | Byte stream cipher (`src/oldcrypt.c`) |
+| RAR 1.3 and 1.4 | Sums of the password bytes | Byte stream cipher (`src/oldcrypt.c`) |
 
-The key function is slow on purpose. The reader and the writer keep
+`src/rarcrypt.h` has one cipher type, `rk_cipher`, for all methods.
+The reader and the writer call `rk_cipher_decrypt` and
+`rk_cipher_encrypt` and do not know the method. The AES methods work in
+blocks of 16 bytes; the old ciphers work on single bytes, so the packed
+size has no padding. The old ciphers are weak and are only for old
+readers.
+
+The AES key function is slow on purpose. The reader and the writer keep
 the last keys, so an archive with one salt makes the keys one time.
 
 Reading: the format modules decrypt headers in `read_block` (RAR 5.0)
@@ -369,10 +388,11 @@ fields have a fixed size. Thus the output must be seekable.
 | `units` | vint encoding (also with extra width), CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces, Huffman code lengths at the 15-bit limit, volume names, the RAR 5.0, RAR 2.9, RAR 2.0 and RAR 1.5 encoders at each level (1 byte, zeros, mixed repeats up to 1.2 MB back, x86 calls) with their decoders, and three solid files for each (a repeated file must pack to less than 32 bytes). Published test vectors for SHA-1, SHA-256, HMAC, PBKDF2 and AES, and the RAR 5.0 and RAR 4.x keys. |
 | `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, text, empty directory), archives it as RAR 5.0 stored, compressed with `-m1`, `-m3`, solid `-m4` and `-m5` (with BLAKE2sp), and as RAR 4.x stored, `-m3` and solid `-m5`, with the RAR 2.0 (`-2`) and RAR 1.5 (`-15`) algorithms at `-m3` and solid `-m5`, encrypted: RAR 5.0 `-p`, RAR 5.0 solid `-hp`, RAR 4.x `-p` and RAR 4.x stored `-hp`, and as volumes of 64 KB: RAR 5.0 `-m3`, RAR 5.0 solid `-hp`, RAR 4.x stored, RAR 4.x `-m3 -p`. It extracts each archive with rarkit and with each installed outside reader: bsdtar; 7z if it has the RAR codec; unrar for stored archives only. bsdtar does not read the solid RAR 4.x archive, the RAR 2.0 and RAR 1.5 archives or the encrypted archives. Each result must be equal to the source. A wrong password must give exit code 11. Each volume set must have 3 or more volumes, and a missing last volume must give exit code 2. A changed data byte must give exit code 3 (or 2 in compressed data, or 11 in encrypted data). |
 | `unsafe-names` | Names with `..`, a leading `/` or empty parts are not extracted. |
+| `rar13` | `tests/make_rar13.c` writes RAR 1.3 archives: stored, with a comment, encrypted, compressed and solid, and one with a changed byte. rarkit must test them, need the password and find the changed byte. unrar, if installed, must test the stored archives. |
 | `wild` (not in CI) | `tests/wild/run.sh build/rarkit` downloads 12 archives from 1990s file archives (SAC, CD-ROM collections at textfiles.com), checks their SHA-256 and runs `rarkit t`. The archives are not in the repository because their licenses do not let us copy them. |
 | `corpus` | `rarkit t` on 86 archives from the libarchive and rarfile test data, made by RAR. Each gives its expected exit code, also with the correct and a wrong password for the encrypted archives. Some archives are damaged on purpose. |
 
-The RAR 5.0 reader was tested with 4,500 changed archives, the RAR 4.x reader with 3,000, and the volume reader with 300 changed volume sets (both formats, stored and compressed), under
+The RAR 5.0 reader was tested with 4,500 changed archives, the RAR 4.x reader with 3,000, the RAR 1.3 reader with 400, the RAR 2.0 and 1.5 decoders and the RAR 1.5 cipher with 450, and the volume reader with 300 changed volume sets (both formats, stored and compressed), under
 AddressSanitizer and UndefinedBehaviorSanitizer, with and without
 correct header CRC32 values. There were no faults.
 
