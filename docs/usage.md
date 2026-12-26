@@ -20,12 +20,12 @@ Options:
   stores a CRC32 checksum. The RAR 4.x format can only store CRC32.
 - `-mN`: compression level, 0 to 5. `-m0` stores the files. `-m1` is the
   fastest and `-m5` gives the smallest archive. Without `-m`, rarkit
-  uses `-m3` for RAR 5.0 and stores the files for RAR 4.x. RAR 4.x
-  archives can only be stored.
+  uses `-m3`. RAR 4.x archives use the RAR 2.9 algorithm, which RAR 3.0
+  and later can read. Use `-4 -m0` for RAR 2.x and older readers.
 - `-s`: make a solid archive. All files share one dictionary, so many
   similar files (for example source code) give a much smaller archive.
   To extract one file, a reader must decompress the files before it.
-  Needs RAR 5.0 and a level of 1 to 5.
+  Needs a level of 1 to 5. bsdtar cannot read solid RAR 4.x archives.
 - `-y`: replace files that exist. Without `-y`, rarkit does not change
   files that exist.
 
@@ -54,9 +54,10 @@ rarkit does not extract links. It shows `SKIP` for each link.
 
 ## Limits
 
-- rarkit compresses only RAR 5.0 archives. It uses a dictionary of
-  4 MB or less (the smallest size that holds the file), so that the
-  archive is easy to extract on small systems.
+- rarkit uses a dictionary of 4 MB or less (the smallest size that
+  holds the file), so that the archive is easy to extract on small
+  systems.
+- RAR 4.x compression writes no PPM blocks and no filters.
 - rarkit uses the x86 filter for parts of a file that look like x86
   program code (Windows and Linux programs). It does not use the other
   filters (delta, ARM).

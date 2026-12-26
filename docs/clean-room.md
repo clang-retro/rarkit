@@ -71,9 +71,10 @@ are inferred from archives, with these rules:
   the compression algorithm.
 - Get legal advice before the repository is made public.
 
-Compressed writing (RAR 5.0 only, `src/pack_rar5.c`) is now added. It
-writes the stream that the RAR 5.0 decoder reads, so its facts are the
-**A** facts of the decoder. The encoder methods (match finder, parse,
+Compressed writing (`src/lzenc.c`, `src/pack_rar5.c` and
+`src/pack_rar3.c`) is now added. It writes the streams that the RAR 5.0
+and RAR 2.9 decoders read, so its facts are the **A** facts of the
+decoders. The encoder methods (match finder, parse,
 block split) are common LZ and Huffman methods, not RAR facts. Its
 output is checked with the rarkit decoder, bsdtar (libarchive) and
 7-Zip, never with unrar or rar.

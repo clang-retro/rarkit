@@ -8,6 +8,7 @@
  */
 #include "rarkit/rar4.h"
 #include "rarkit/checksum.h"
+#include "rarkit/rar5.h"   /* RK_COMP_DICTLOG: the layout of rk_entry.priv */
 
 #include "bytes.h"
 #include "fileio.h"
@@ -464,7 +465,7 @@ static rk_status rar4_write_main(rk_writer *w)
         return st;
     memset(h, 0, sizeof h);
     h[2] = RK4_HEAD_MAIN;
-    put16(h + 3, 0);                 /* flags */
+    put16(h + 3, w->solid ? RK4_MHD_SOLID : 0);   /* flags */
     put16(h + 5, RK4_MAIN_SIZE);     /* RESERVED1 and RESERVED2 are 0 */
     put16(h, head_crc(h + 2, RK4_MAIN_SIZE - 2));
     return rk_write_all(w->fp, h, sizeof h);
@@ -483,7 +484,12 @@ static int is_ascii(const char *s)
 static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
 {
     size_t name_len = strlen(e->name), i;
-    int large = e->unpacked_size > 0xFFFFFFFFu;
+    /*
+     * The header is written twice, before and after the data, and must
+     * keep its length. The packed size of a compressed file is known only
+     * at the end, so a file near 4 GB gets the 64-bit fields before.
+     */
+    int large = e->unpacked_size > (e->method ? 0xE0000000u : 0xFFFFFFFFu);
     size_t name_pos = RK4_FILE_SIZE + (large ? 8 : 0);
     size_t size = name_pos + name_len;
     unsigned flags = RK4_HFL_LONG_BLOCK;
@@ -499,6 +505,10 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
         return RK_E_ARG;   /* HEAD_SIZE is 16 bits */
     if (e->is_dir)
         flags |= RK4_LHD_DIRECTORY;
+    else if (e->method)
+        flags |= (unsigned)RK_COMP_DICTLOG(e->priv) << 5;   /* 64 KB << n */
+    if (e->solid)
+        flags |= RK4_LHD_SOLID;
     if (large)
         flags |= RK4_LHD_LARGE;
     if (!is_ascii(e->name))
@@ -515,8 +525,8 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     h[15] = (uint8_t)host;
     rk_store_le32(h + 16, e->data_crc);
     rk_store_le32(h + 20, unix_to_dos(e->has_mtime ? e->mtime : 0));
-    h[24] = RK4_UNP_VER_WRITE;
-    h[25] = RK4_METHOD_STORE;
+    h[24] = e->method ? RK4_UNP_VER_LZ29 : RK4_UNP_VER_WRITE;
+    h[25] = (uint8_t)(RK4_METHOD_STORE + e->method);
     put16(h + 26, (unsigned)name_len);
     rk_store_le32(h + 28, (uint32_t)e->attributes);
     if (large) {

@@ -41,7 +41,7 @@ typedef struct rk_pack_args {
     rk_write_fn  out;          /* receives the packed bytes */
     void        *out_ctx;
     int          level;        /* 1 (fastest) to 5 (smallest) */
-    unsigned     dict_log;     /* dictionary size is 128 KB << dict_log */
+    unsigned     dict_log;     /* dictionary size code of the format */
     void       **state;        /* encoder state kept by the writer for
                                   solid archives, or NULL */
     int          solid;        /* continue the dictionary in *state */
@@ -108,5 +108,23 @@ void rk_rar5_pack_free(void *state);
  * that holds a file of the given size, but not more than max_log.
  */
 unsigned rk_rar5_dict_log(uint64_t size, unsigned max_log);
+
+/*
+ * Pack with the RAR 2.9 LZ algorithm, unpack version 29 (pack_rar3.c).
+ * The dictionary is 64 KB << a->dict_log. Returns as rk_rar5_pack.
+ */
+rk_status rk_rar3_pack(rk_pack_args *a);
+
+/* Free a RAR 2.9 encoder state that rk_rar3_pack kept. */
+void rk_rar3_pack_free(void *state);
+
+/* Largest dictionary of the RAR 2.9 encoder: 64 KB << 6 = 4 MB. */
+#define RK_RAR3_MAX_DICT_LOG 6u
+
+/*
+ * Return the smallest dictionary size code (dictionary = 64 KB << code)
+ * that is larger than a file of the given size, but not more than 4 MB.
+ */
+unsigned rk_rar3_dict_log(uint64_t size);
 
 #endif

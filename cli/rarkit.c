@@ -40,8 +40,8 @@ static int usage(void)
           "  -4  write the RAR 1.5 to 4.x format, not RAR 5.0\n"
           "  -b  store BLAKE2sp checksums, not CRC32 (RAR 5.0 only)\n"
           "  -mN compression level: 0 store, 1 fastest to 5 smallest,\n"
-          "      3 if not given (RAR 5.0 only; RAR 4.x is stored)\n"
-          "  -s  solid archive: smaller for many similar files (RAR 5.0)\n"
+          "      3 if not given\n"
+          "  -s  solid archive: smaller for many similar files\n"
           "  -y  replace files that exist\n", stderr);
     return EXIT_USAGE;
 }
@@ -231,14 +231,10 @@ static int cmd_add(int argc, char **argv)
         fputs("rarkit: -b needs the RAR 5.0 format\n", stderr);
         return EXIT_USAGE;
     }
-    if (format == RK_FORMAT_RAR4 && level > 0) {
-        fputs("rarkit: compression needs the RAR 5.0 format\n", stderr);
-        return EXIT_USAGE;
-    }
     if (level < 0)
-        level = format == RK_FORMAT_RAR5 ? 3 : 0;
+        level = 3;
     if (solid && level == 0) {
-        fputs("rarkit: -s needs compression (RAR 5.0, -m1 to -m5)\n", stderr);
+        fputs("rarkit: -s needs compression (-m1 to -m5)\n", stderr);
         return EXIT_USAGE;
     }
     if (argc - i < 2)

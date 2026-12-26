@@ -1,7 +1,8 @@
 /*
  * rarkit - archive writer: the parts that are the same for each format.
  *
- * The writer stores file data, or compresses it with the RAR 5.0 codec.
+ * The writer stores file data, or compresses it with the RAR 5.0 codec
+ * (RAR 5.0 archives) or the RAR 2.9 codec (RAR 4.x archives).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -37,8 +38,6 @@ rk_status rk_writer_set_level(rk_writer *w, int level)
 {
     if (level < 0 || level > 5)
         return RK_E_ARG;
-    if (level > 0 && w->format != RK_FORMAT_RAR5)
-        return RK_E_UNSUPPORTED;
     w->level = level;
     return RK_OK;
 }
@@ -47,13 +46,17 @@ rk_status rk_writer_set_solid(rk_writer *w, int solid)
 {
     if (w->count > 0)
         return RK_E_ARG;
-    if (solid && w->format != RK_FORMAT_RAR5)
-        return RK_E_UNSUPPORTED;
     /* The archive flags are in the main header: write it again. */
     w->solid = solid != 0;
     if (w->start < 0 || rk_fseek(w->fp, w->start, SEEK_SET))
         return RK_E_IO;
     return w->ops->write_main(w);
+}
+
+/* Return the codec that compresses the files of the archive. */
+static const rk_codec *pack_codec(const rk_writer *w)
+{
+    return w->format == RK_FORMAT_RAR5 ? &rk_codec_rar5 : &rk_codec_rar3;
 }
 
 /* State for writing one data area and computing the checksums. */
@@ -97,7 +100,7 @@ static rk_status copy_data(rk_writer *w, rk_entry *e,
                            rk_source_fn source, void *ctx)
 {
     pack_ctx *p = (pack_ctx *)calloc(1, sizeof *p);
-    const rk_codec *codec = e->method ? &rk_codec_rar5 : &rk_codec_store;
+    const rk_codec *codec = e->method ? pack_codec(w) : &rk_codec_store;
     rk_pack_args args;
     rk_status st;
 
@@ -159,20 +162,29 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
     e->packed_size = e->unpacked_size;
 
     /*
-     * Compressed files: method = level, version 0, and the smallest
-     * dictionary that holds the file. Empty files and directories are
-     * stored, but not in a solid archive: there an entry without the
-     * method and the solid flag breaks the solid chain for 7-Zip (see
-     * docs/format-sources.md).
+     * Compressed files: method = level, and the smallest dictionary that
+     * holds the file. Empty files and directories are stored, but not in
+     * a solid archive: there an entry without the method and the solid
+     * flag breaks the solid chain for 7-Zip (see docs/format-sources.md).
+     * A RAR 4.x directory header has no room for a method, because the
+     * dictionary bits mark it as a directory.
      */
-    if (w->level > 0 && (w->solid || (!e->is_dir && e->unpacked_size > 0))) {
+    if (w->level > 0 && (w->solid || (!e->is_dir && e->unpacked_size > 0)) &&
+        !(e->is_dir && w->format == RK_FORMAT_RAR4)) {
         /*
          * In a solid archive all files use the largest dictionary, and
-         * each file after the first continues it (solid flag, bit 6).
+         * each file after the first continues it. priv has the layout of
+         * the RAR 5.0 compression information for both formats; the RAR
+         * 4.x code reads the method, solid flag and dictionary from it.
          */
-        unsigned log = w->solid ? RK_RAR5_MAX_DICT_LOG
-                                : rk_rar5_dict_log(e->unpacked_size,
-                                                   RK_RAR5_MAX_DICT_LOG);
+        unsigned log;
+        if (w->format == RK_FORMAT_RAR5)
+            log = w->solid ? RK_RAR5_MAX_DICT_LOG
+                           : rk_rar5_dict_log(e->unpacked_size,
+                                              RK_RAR5_MAX_DICT_LOG);
+        else
+            log = w->solid ? RK_RAR3_MAX_DICT_LOG
+                           : rk_rar3_dict_log(e->unpacked_size);
         e->method = (unsigned)w->level;
         e->solid = w->solid && w->solid_started;
         e->priv = ((uint64_t)e->method << 7) | ((uint64_t)e->solid << 6) |
@@ -180,6 +192,9 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
         e->packed_size = 0;
         if (w->solid && !e->is_dir)
             w->solid_started = 1;
+    } else if (e->is_dir && w->solid) {
+        /* A RAR 4.x directory: stored, but with the solid flag. */
+        e->solid = w->solid_started;
     }
     w->count++;
 
@@ -209,7 +224,7 @@ rk_status rk_writer_close(rk_writer *w)
 {
     rk_status st;
 
-    rk_codec_rar5.free_pack_state(w->pack_state);
+    pack_codec(w)->free_pack_state(w->pack_state);
     w->pack_state = NULL;
     st = w->ops->write_end(w);
     if (st == RK_OK && fflush(w->fp))
