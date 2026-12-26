@@ -160,7 +160,7 @@ static void test_huff_lengths(void)
     memset(freq, 0, sizeof freq);
     freq[7] = 3;
     huff_lengths(freq, 40, 15, lens);
-    CHECK(lens[7] == 1 && lens[6] == 0, "huffman one symbol");
+    CHECK(lens[7] == 1 && lens[0] == 1 && lens[6] == 0, "huffman one symbol");
 }
 
 /* Memory source and sink for the codec test. */

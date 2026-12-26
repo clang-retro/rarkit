@@ -81,6 +81,7 @@ facts above. It also uses these facts:
 |------|------|--------|
 | Compression information of a written file: bits 0-5 version 0, bits 7-9 method 1 to 5, bits 10-14 dictionary size | `src/writer.c` | T: technote, file header |
 | A vint can have extra groups: 0x80 bytes and a last 0x00 byte give the same value. bsdtar and rarkit read such a data size field | `rk_put_vint_width` | O: bsdtar on rarkit archives, `tests/roundtrip.sh` |
+| Each Huffman table must be a complete code. 7-Zip gives "Data Error" for a table with only one 1-bit code (bsdtar and rarkit read it); the encoder gives a second symbol a code | `huff_lengths` | O: 7-Zip 25.01 and 26.00 on rarkit archives |
 | A block can end in the middle of a file and the next block can start with new tables; bsdtar reads the blocks that rarkit writes | `flush_block` | O: bsdtar on rarkit archives |
 
 ## RAR 1.5 compression (source A)

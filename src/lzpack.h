@@ -60,7 +60,8 @@ void bo_free(bitout *b);
  *   n       - the number of symbols, at most HUFF_ENC_MAX.
  *   maxbits - the longest code length.
  *   lens    - receives the length of each symbol.
- * If only one symbol has a count, it gets length 1.
+ * If only one symbol has a count, it and one other symbol get length 1,
+ * so that the code is complete. n must be 2 or more.
  */
 void huff_lengths(const uint32_t *freq, unsigned n, unsigned maxbits,
                   uint8_t *lens);

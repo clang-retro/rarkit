@@ -154,7 +154,12 @@ void huff_lengths(const uint32_t *freq, unsigned n, unsigned maxbits,
     if (m == 0)
         return;
     if (m == 1) {
+        /*
+         * One symbol: give a second symbol a code too, so the code is
+         * complete. 7-Zip rejects a table with one 1-bit code.
+         */
         lens[leaves[0].sym] = 1;
+        lens[leaves[0].sym == 0 ? 1 : 0] = 1;
         return;
     }
 
