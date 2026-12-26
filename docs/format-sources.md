@@ -85,6 +85,7 @@ facts above. It also uses these facts:
 | In a solid archive, 7-Zip starts a new dictionary at an entry without the method and the solid flag, also at a directory or an empty stored file. So rarkit gives each entry after the first file the method and the solid flag | `rk_writer_add` | O: 7-Zip 25.01 on rarkit archives |
 | A compressed empty file can have no data at all (packed size 0); 7-Zip and bsdtar read it | `rar5_unpack` | O: 7-Zip 25.01 and bsdtar on rarkit archives |
 | The distance history and the tables continue into the next solid file | `rk_rar5_pack` | A; checked with 7-Zip and bsdtar on rarkit solid archives |
+| The encoder writes filter symbol 256 with the start (bytes after the current position) and the length in the coding of `read_filter`, and type 2 (E8E9). The x86 change is the reverse of `apply_filter`, with the file position of each range | `src/pack_rar5.c`, `src/x86filter.c` | A; checked with 7-Zip 25.01 and bsdtar on rarkit archives |
 | A block can end in the middle of a file and the next block can start with new tables; bsdtar reads the blocks that rarkit writes | `flush_block` | O: bsdtar on rarkit archives |
 
 ## RAR 1.5 compression (source A)

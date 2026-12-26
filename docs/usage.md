@@ -57,7 +57,9 @@ rarkit does not extract links. It shows `SKIP` for each link.
 - rarkit compresses only RAR 5.0 archives. It uses a dictionary of
   4 MB or less (the smallest size that holds the file), so that the
   archive is easy to extract on small systems.
-- rarkit does not use filters when it compresses.
+- rarkit uses the x86 filter for parts of a file that look like x86
+  program code (Windows and Linux programs). It does not use the other
+  filters (delta, ARM).
 - In a solid archive, all files use a 4 MB dictionary.
 - Empty files are stored. Data that does not compress (for example
   data that is already compressed) becomes about 0.1% larger.

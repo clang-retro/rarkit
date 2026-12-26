@@ -7,8 +7,8 @@ run on old and new systems.
 ## What it does
 
 - Makes compressed RAR 5.0 archives, with five levels from fastest to
-  smallest, and solid archives for many similar files. 7-Zip and bsdtar
-  open them.
+  smallest, and solid archives for many similar files. Programs get the
+  x86 filter, which makes them smaller. 7-Zip and bsdtar open them.
 - Makes RAR 5.0 and RAR 4.x archives with stored files that unrar, 7-Zip
   and bsdtar can open.
 - Lists, tests and extracts RAR 1.5 to 5.0 archives with stored files.
