@@ -182,9 +182,9 @@ rk_status rk_writer_open(rk_writer *w, FILE *fp, rk_format format,
  * Set the compression level for the entries that are added next.
  *   w     - the writer.
  *   level - 0 stores the data. 1 (fastest) to 5 (smallest) compress it.
- * Returns RK_OK, RK_E_ARG if the level is not 0 to 5, or
- * RK_E_UNSUPPORTED if the format cannot be compressed by rarkit (only
- * RAR 5.0 can). A new writer stores the data.
+ * Returns RK_OK, or RK_E_ARG if the level is not 0 to 5. A new writer
+ * stores the data. RAR 5.0 archives use the RAR 5.0 algorithm, RAR 4.x
+ * archives use the RAR 2.9 algorithm.
  */
 rk_status rk_writer_set_level(rk_writer *w, int level);
 
@@ -195,8 +195,7 @@ rk_status rk_writer_set_level(rk_writer *w, int level);
  * decompress the files before it.
  *   w     - the writer.
  *   solid - nonzero for a solid archive.
- * Returns RK_OK, RK_E_ARG if entries were added, RK_E_UNSUPPORTED if the
- * format is not RAR 5.0, or RK_E_IO.
+ * Returns RK_OK, RK_E_ARG if entries were added, or RK_E_IO.
  */
 rk_status rk_writer_set_solid(rk_writer *w, int solid);
 

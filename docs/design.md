@@ -116,10 +116,19 @@ The PPMd model keeps its memory as one heap of 12-byte units, with
 heap is full, so the decoder must use the same layout. All fields are
 read and written with `memcpy`, so the layout is the same on each host.
 
-### RAR 5.0 encoder
+### Encoders
 
-`pack_rar5.c` writes the stream that `codec_rar5.c` reads. The level
-selects the search and the parse:
+The RAR 2.9 and RAR 5.0 formats code the same items, so one engine
+(`lzenc.c`) does the work for both. A format module gives an
+`lzformat`: the table layout, the symbol prices and the functions that
+count and write the tokens of a block.
+
+| Module | Writes the stream of | Format parts |
+|--------|----------------------|--------------|
+| `pack_rar5.c` | `codec_rar5.c` | block headers with sizes, the x86 filter |
+| `pack_rar3.c` | `codec_rar3.c` | one bit stream for each file, length-2 matches with their own symbols, table lengths as changes to the old tables |
+
+The level selects the search and the parse:
 
 | Level | Match finder | Parse |
 |-------|--------------|-------|
@@ -131,7 +140,7 @@ selects the search and the parse:
 
 Parts:
 
-- `lzpack.c` has the parts that other encoders can use: a bit writer,
+- `lzpack.c` has the parts that all encoders use: a bit writer,
   length-limited Huffman code lengths (the counts are halved until the
   longest code is 15 bits or less), and the match finder.
 - The match finder keeps two dictionaries of data in a buffer, and moves
@@ -143,6 +152,10 @@ Parts:
 - Tokens: literal, new match, match at one of the last four distances,
   and "repeat the last match". The encoder keeps the same distance
   history as the decoder.
+- The format gives the price of each length for each distance class
+  (the classes are the steps of the length bonus for far distances).
+  The engine makes these tables again when the prices change, so the
+  parse reads prices from arrays, not from function calls.
 - The price-based parse takes 4096 positions at a time. For each
   position it finds the cheapest list of tokens that reaches it, by the
   bit prices of the symbols. A match of the nice length or longer ends
@@ -154,7 +167,34 @@ Parts:
 - The packed size of a file is known only after the data. The size
   field of the header has room for 2 times the file size plus 64 KB,
   with extra zero vint groups, so the header has the same length when
-  it is written again.
+  it is written again. A RAR 4.x header gets the 64-bit size fields
+  for compressed files larger than 3.5 GB.
+
+### RAR 2.9 encoder
+
+`pack_rar3.c` writes RAR 4.x archives with unpack version 29 and method
+0x30 + level. The data of each file is one bit stream:
+
+1. Tables, at a byte: bit 0 (not PPM), the "keep old tables" bit, the
+   bit length code and the table lengths. The module writes the lengths
+   as changes to the old tables if that is shorter.
+2. The symbols of the block.
+3. Symbol 256, then 1 (new tables at the next byte), or 01 (end of the
+   file; the next solid file starts with new tables).
+
+The dictionary is the smallest one that is larger than the file, at most
+4 MB, as WinRAR selects it. The longest match is 257 bytes. The module
+writes no PPM blocks and no filters.
+
+Benchmark set (12.8 MB: C code, programs, random data, text):
+
+| Level | RAR 4.x | Time | RAR 5.0 |
+|-------|---------|------|---------|
+| `-m1` | 3,886,666 | 0.7 s | 3,861,056 |
+| `-m3` | 3,423,879 | 4.1 s | 3,399,143 |
+| `-m5` | 3,330,712 | 6.3 s | 3,306,692 |
+
+RAR 5.0 is smaller because of the x86 filter and its longer matches.
 
 ### x86 filter
 
@@ -190,8 +230,16 @@ its compression information. The first file has no solid flag. All
 files use the largest dictionary (4 MB), because the dictionary of a
 solid stream cannot grow.
 
-On the C files of `src/` (22 files, 196 KB), `-m4 -s` gives 44,833
-bytes and `-m4` without `-s` gives 57,297 bytes (22% smaller). On the
+RAR 4.x is the same, with two changes. The main header gets flag
+0x0008, and each file header after the first file gets flag 0x0010. A
+directory has no method (its dictionary bits mark it as a directory),
+so it is stored, but it also gets flag 0x0010: without it, 7-Zip starts
+a new solid group and cannot read the next file. An empty file gets a
+block with tables and the end code.
+
+On the C files of `src/` (17 files, 236 KB), `-m4 -s` gives 53,511
+bytes and `-m4` without `-s` gives 69,905 bytes (23% smaller). For RAR
+4.x (`-4`) the sizes are 53,650 and 70,183. On the
 Linux kernel headers (`/usr/include/linux`, 4.9 MB, 760 files), `-m4 -s`
 gives 1.12 MB and `-m4` gives 1.51 MB.
 
@@ -218,8 +266,8 @@ fields have a fixed size. Thus the output must be seekable.
 
 | Test | What it checks |
 |------|----------------|
-| `units` | vint encoding (also with extra width), CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces, Huffman code lengths at the 15-bit limit, the RAR 5.0 encoder at each level (1 byte, zeros, mixed repeats) with the decoder, and three solid files (a repeated file must pack to less than 32 bytes). |
-| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, text, empty directory), archives it as RAR 5.0 stored, compressed with `-m1`, `-m3`, solid `-m4` and `-m5` (with BLAKE2sp), and as RAR 4.x. It extracts each archive with rarkit and with each installed outside reader: bsdtar; 7z if it has the RAR codec; unrar for stored archives only. Each result must be equal to the source. A changed data byte must give exit code 3 (or 2 in compressed data). |
+| `units` | vint encoding (also with extra width), CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces, Huffman code lengths at the 15-bit limit, the RAR 5.0 and RAR 2.9 encoders at each level (1 byte, zeros, mixed repeats up to 1.2 MB back, x86 calls) with their decoders, and three solid files for each (a repeated file must pack to less than 32 bytes). |
+| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, text, empty directory), archives it as RAR 5.0 stored, compressed with `-m1`, `-m3`, solid `-m4` and `-m5` (with BLAKE2sp), and as RAR 4.x stored, `-m3` and solid `-m5`. It extracts each archive with rarkit and with each installed outside reader: bsdtar; 7z if it has the RAR codec; unrar for stored archives only. bsdtar does not read the solid RAR 4.x archive. Each result must be equal to the source. A changed data byte must give exit code 3 (or 2 in compressed data). |
 | `unsafe-names` | Names with `..`, a leading `/` or empty parts are not extracted. |
 | `wild` (not in CI) | `tests/wild/run.sh build/rarkit` downloads 12 archives from 1990s file archives (SAC, CD-ROM collections at textfiles.com), checks their SHA-256 and runs `rarkit t`. The archives are not in the repository because their licenses do not let us copy them. |
 | `corpus` | `rarkit t` on 71 archives from the libarchive and rarfile test data, made by RAR. Each gives its expected exit code. Some archives are damaged on purpose. |

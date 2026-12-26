@@ -5,10 +5,14 @@
 #
 # Makes a test tree, archives it with rarkit (RAR 5.0 stored, RAR 5.0
 # compressed at levels 1, 3 and 5, solid, RAR 5.0 with BLAKE2sp, and RAR
-# 4.x),
-# then extracts it with rarkit and with each outside reader that is
-# installed (bsdtar, 7z, unrar). Each extracted tree must be equal to the
-# source tree.
+# 4.x stored, compressed and solid), then extracts it with rarkit and
+# with each outside reader that is installed (bsdtar, 7z, unrar). Each
+# extracted tree must be equal to the source tree.
+#
+# bsdtar cannot read solid RAR 4.x archives, so it does not read that
+# mode. libarchive 3.7.2 also gives CRC errors for RAR 4.x files larger
+# than the dictionary (4 MB), also for archives from WinRAR, so the test
+# files are smaller.
 #
 # unrar reads only the stored archives. The RAR license does not let
 # its code be used to make a compatible archiver, so it is not used to
@@ -67,14 +71,16 @@ if command -v 7z >/dev/null 2>&1 &&
     seven_rar=1
 fi
 
-for mode in store m1 m3 solid blake2 rar4; do
+for mode in store m1 m3 solid blake2 rar4 rar4m3 rar4solid; do
     case $mode in
         store)  flag="-m0" ;;
         m1)     flag="-m1" ;;
         m3)     flag="" ;;          # the default level
         solid)  flag="-s -m4" ;;
         blake2) flag="-b -m5" ;;
-        rar4)   flag="-4" ;;
+        rar4)   flag="-4 -m0" ;;
+        rar4m3) flag="-4 -m3" ;;
+        rar4solid) flag="-4 -s -m5" ;;
     esac
     stored=0
     case $mode in store|rar4) stored=1 ;; esac
@@ -89,7 +95,7 @@ for mode in store m1 m3 solid blake2 rar4; do
     same_tree src "out-$mode"; check "$mode: rarkit extract" $?
 
     # Outside readers, if present.
-    if command -v bsdtar >/dev/null 2>&1; then
+    if command -v bsdtar >/dev/null 2>&1 && [ $mode != rar4solid ]; then
         rm -rf "bsdtar-$mode"; mkdir "bsdtar-$mode"
         rc=0; LC_ALL=C.UTF-8 bsdtar -xf "$arc" -C "bsdtar-$mode" || rc=$?
         [ $rc -eq 0 ] && { same_tree src "bsdtar-$mode" || rc=1; }

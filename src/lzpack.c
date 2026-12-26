@@ -234,6 +234,8 @@ rk_status lzmf_init(lzmf *mf, rk_source_fn in, void *in_ctx, uint64_t size,
     mf->max_len = cfg->max_len;
     mf->chain = cfg->chain ? cfg->chain : 1;
     mf->nice = cfg->nice < 4 ? 4 : cfg->nice;
+    if (mf->nice > mf->max_len)
+        mf->nice = mf->max_len;   /* a search never gives more */
     mf->ahead = cfg->ahead;
     mf->tree = cfg->tree;
 

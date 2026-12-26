@@ -20,7 +20,8 @@ Sources:
 - **O**: observed behavior of an outside reader, with the test that shows
   it. Readers: unrar 7.12 freeware (Linux x64, binary SHA-256
   `f410b83c942f06479c0aa22821e82c5cb484ac2d6b3f416847c2f074b48f1423`),
-  bsdtar 3.7.2 (libarchive 3.7.2), 7-Zip 23.01.
+  bsdtar 3.7.2 (libarchive 3.7.2), 7-Zip 23.01 and 25.01 (official Linux
+  x64 build with the RAR codec).
 
 | Fact | Code | Source |
 |------|------|--------|
@@ -143,6 +144,20 @@ RAR 3.x archives in `tests/corpus` (CRC32 of each file).
 | Filter rules: register 4 = length, register 6 = file offset of the range; delta, RGB and audio use register 0 (and 1 for RGB); filter memory is 256 KB | `run_filter` |
 | A solid file continues the window, the filter programs, the tables (if the last file did not ask for new ones) and the PPM model | `state_for_entry`, `rar3_unpack` |
 | A solid file after a file that ended in a PPM block starts with a new block header (tables, or PPM parameters with a new range coder). Source: O, `rarfile/unicode.rar` in `tests/corpus`; the A source said that the range coder continues, which fails on this archive | `rar3_unpack` |
+
+The encoder (`src/pack_rar3.c`) uses the facts above in reverse, and
+these facts:
+
+| Fact | Code | Source |
+|------|------|--------|
+| The encoder writes the length-2 short symbols only for distances up to 256; other matches need length 3 + bonus | `r3_min_len` | A |
+| Above 0x20000 the distance slots are 34 + (d - 1 - 0x20000) / 64 KB (16 bits) up to 1 MB, then 48 + (d - 1 - 1 MB) / 256 KB (18 bits) | `dist_slot3` | A, from the slot counts above |
+| WinRAR selects a dictionary larger than the file: 1 MB file with 2 MB, 204,288 bytes with 256 KB, 20,111 bytes with 128 KB | `rk_rar3_dict_log` | O: `test_read_format_rar_binary_data.rar`, `_filter.rar`, `_compress_best.rar` in `tests/corpus` |
+| bsdtar 3.7.2 gives a CRC error for a file of exactly the dictionary size (1 MB in a 1 MB dictionary); a 2 MB dictionary fixes it | `rk_rar3_dict_log` | O: bsdtar on rarkit archives |
+| bsdtar 3.7.2 gives a CRC error for files larger than the 4 MB dictionary, also for the WinRAR file in `test_read_format_rar_multi_lzss_blocks.rar`; 7-Zip and rarkit read them | none | O: bsdtar on that corpus archive and on rarkit archives |
+| bsdtar 3.7.2 does not read solid RAR 4.x archives ("RAR solid archive support unavailable") | none | O: bsdtar on rarkit archives |
+| In a solid archive, a directory without flag 0x0010 starts a new solid group for 7-Zip, and the next file fails with "Data Error" | `rk_writer_add` | O: 7-Zip 25.01 on rarkit archives |
+| UNP_VER 29, METHOD 0x31 to 0x35, dictionary bits 5-7 = log2(dictionary / 64 KB) | `rar4_write_entry` | T4, and O: corpus archives |
 
 ## PPMd variant H (source A)
 
