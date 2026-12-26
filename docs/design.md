@@ -243,6 +243,39 @@ bytes and `-m4` without `-s` gives 69,905 bytes (23% smaller). For RAR
 Linux kernel headers (`/usr/include/linux`, 4.9 MB, 760 files), `-m4 -s`
 gives 1.12 MB and `-m4` gives 1.51 MB.
 
+### Encryption
+
+`src/crypto.c` has SHA-1, SHA-256, HMAC-SHA256, PBKDF2-HMAC-SHA256 and
+AES (128 and 256-bit keys, CBC). The code makes the AES tables at the
+first use, from the definition of the S-box, so the source has no large
+tables. `src/rarcrypt.c` makes the RAR keys from a password:
+
+| Format | Key function | Cipher |
+|--------|--------------|--------|
+| RAR 5.0 | PBKDF2-HMAC-SHA256, 2^15 iterations when rarkit writes (the archive gives the count when rarkit reads, at most 2^24) | AES-256 CBC |
+| RAR 4.x (unpack version 29) | 2^18 rounds of SHA-1 over the UTF-16 password and the salt | AES-128 CBC |
+
+The key function is slow on purpose. The reader and the writer keep
+the last keys, so an archive with one salt makes the keys one time.
+
+Reading: the format modules decrypt headers in `read_block` (RAR 5.0)
+and `read_head` (RAR 4.x). `rk_reader_unpack` decrypts the data area in
+blocks of 64 KB before the codec reads it, so the codecs do not know
+about encryption. With the RAR 5.0 tweak flag, the reader changes the
+checksums with the key before it compares them.
+
+Writing: `rk_writer_set_password` makes one random salt for the
+archive. Each RAR 5.0 file gets a random IV. RAR 4.x files use the IV
+from the key function, so all files of an archive use the same key and
+IV, as in archives that RAR makes. The writer encrypts the packed data
+in blocks of 64 KB and pads the last block with zeros. With `-hp`, the
+writer also encrypts each header: RAR 5.0 headers get a random IV, and
+RAR 4.x headers start with the salt.
+
+Passwords are copied into the reader and the writer, and are set to
+zero when they close. The AES tables are made without a lock: two
+threads that make them at the same time write the same values.
+
 ### How the writer gets the checksums
 
 The checksum of a file is known only after the file is read. The writer
@@ -266,11 +299,11 @@ fields have a fixed size. Thus the output must be seekable.
 
 | Test | What it checks |
 |------|----------------|
-| `units` | vint encoding (also with extra width), CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces, Huffman code lengths at the 15-bit limit, the RAR 5.0 and RAR 2.9 encoders at each level (1 byte, zeros, mixed repeats up to 1.2 MB back, x86 calls) with their decoders, and three solid files for each (a repeated file must pack to less than 32 bytes). |
-| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, text, empty directory), archives it as RAR 5.0 stored, compressed with `-m1`, `-m3`, solid `-m4` and `-m5` (with BLAKE2sp), and as RAR 4.x stored, `-m3` and solid `-m5`. It extracts each archive with rarkit and with each installed outside reader: bsdtar; 7z if it has the RAR codec; unrar for stored archives only. bsdtar does not read the solid RAR 4.x archive. Each result must be equal to the source. A changed data byte must give exit code 3 (or 2 in compressed data). |
+| `units` | vint encoding (also with extra width), CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces, Huffman code lengths at the 15-bit limit, the RAR 5.0 and RAR 2.9 encoders at each level (1 byte, zeros, mixed repeats up to 1.2 MB back, x86 calls) with their decoders, and three solid files for each (a repeated file must pack to less than 32 bytes). Published test vectors for SHA-1, SHA-256, HMAC, PBKDF2 and AES, and the RAR 5.0 and RAR 4.x keys. |
+| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, text, empty directory), archives it as RAR 5.0 stored, compressed with `-m1`, `-m3`, solid `-m4` and `-m5` (with BLAKE2sp), and as RAR 4.x stored, `-m3` and solid `-m5`, and encrypted: RAR 5.0 `-p`, RAR 5.0 solid `-hp`, RAR 4.x `-p` and RAR 4.x stored `-hp`. It extracts each archive with rarkit and with each installed outside reader: bsdtar; 7z if it has the RAR codec; unrar for stored archives only. bsdtar does not read the solid RAR 4.x archive or the encrypted archives. Each result must be equal to the source. A wrong password must give exit code 11. A changed data byte must give exit code 3 (or 2 in compressed data, or 11 in encrypted data). |
 | `unsafe-names` | Names with `..`, a leading `/` or empty parts are not extracted. |
 | `wild` (not in CI) | `tests/wild/run.sh build/rarkit` downloads 12 archives from 1990s file archives (SAC, CD-ROM collections at textfiles.com), checks their SHA-256 and runs `rarkit t`. The archives are not in the repository because their licenses do not let us copy them. |
-| `corpus` | `rarkit t` on 71 archives from the libarchive and rarfile test data, made by RAR. Each gives its expected exit code. Some archives are damaged on purpose. |
+| `corpus` | `rarkit t` on 76 archives from the libarchive and rarfile test data, made by RAR. Each gives its expected exit code, also with the correct and a wrong password for the encrypted archives. Some archives are damaged on purpose. |
 
 The RAR 5.0 reader was tested with 4,500 changed archives, and the RAR 4.x reader with 3,000, under
 AddressSanitizer and UndefinedBehaviorSanitizer, with and without
@@ -287,6 +320,14 @@ file cache.
 | `t`, CRC32, slicing-by-8 CRC | 0.16 s | 1.6 GB/s |
 | `t`, BLAKE2sp | 1.30 s | 200 MB/s |
 | `a`, CRC32, slicing-by-8 CRC | 0.49 s | 520 MB/s (file write is the limit) |
+| `a -pPW`, AES-256, first version (one table, rotations) | 2.76 s | 97 MB/s |
+| `a -pPW`, AES-256, four tables | 1.46 s | 180 MB/s |
+| `t -pPW`, AES-256, four tables | 1.18 s | 220 MB/s |
+| `t -pPW`, RAR 4.x, AES-128, four tables | 1.17 s | 220 MB/s |
+
+AES is the hotspot of encrypted archives. Four round tables (16 KB)
+in place of one table and rotations doubled the speed. The key
+functions take about 30 ms for each salt.
 
 CRC32 was the hotspot, so it uses slicing-by-8. BLAKE2sp uses the
 portable C code. A later change can hash the 8 leaves with SIMD.

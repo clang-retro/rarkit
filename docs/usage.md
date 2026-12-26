@@ -4,10 +4,10 @@
 
 | Command | Action |
 |---------|--------|
-| `rarkit a [-4] [-b] [-mN] [-s] archive.rar path...` | Make a new archive. Directories are added with their contents. |
-| `rarkit l archive.rar` | List the files. Times are UTC. |
-| `rarkit t archive.rar` | Read each file and compare its checksum. |
-| `rarkit x [-y] archive.rar [dir]` | Extract the files into `dir` (default: the current directory). |
+| `rarkit a [-4] [-b] [-mN] [-s] [-pPW\|-hpPW] archive.rar path...` | Make a new archive. Directories are added with their contents. |
+| `rarkit l [-pPW] archive.rar` | List the files. Times are UTC. |
+| `rarkit t [-pPW] archive.rar` | Read each file and compare its checksum. |
+| `rarkit x [-y] [-pPW] archive.rar [dir]` | Extract the files into `dir` (default: the current directory). |
 
 The `l`, `t` and `x` commands find the format of the archive (RAR 1.5
 to 4.x, or RAR 5.0) from its signature.
@@ -26,6 +26,12 @@ Options:
   similar files (for example source code) give a much smaller archive.
   To extract one file, a reader must decompress the files before it.
   Needs a level of 1 to 5. bsdtar cannot read solid RAR 4.x archives.
+- `-pPW`: the password is `PW`. With `a`, rarkit encrypts the data of
+  each file. The names, sizes and times stay visible. With `l`, `t` and
+  `x`, rarkit uses the password to read encrypted files and encrypted
+  headers. Put the option in quotes if the password has spaces.
+- `-hpPW`: like `-pPW` with `a`, but rarkit also encrypts the headers.
+  Then nobody can list the files without the password.
 - `-y`: replace files that exist. Without `-y`, rarkit does not change
   files that exist.
 
@@ -38,6 +44,7 @@ Options:
 | 2 | Fatal error. For example, the archive is not valid or a file cannot be written. |
 | 3 | Checksum error. |
 | 7 | Incorrect command line. |
+| 11 | The password is missing or wrong. |
 
 ## Names
 
@@ -76,8 +83,17 @@ rarkit does not extract links. It shows `SKIP` for each link.
   decodes skipped files without output, so `x` and `t` are as slow as a
   full extract.
 - Links show `SKIP`.
-- Archives with encrypted headers, encrypted files, multivolume
-  archives and RAR 1.3 (and earlier) archives are not supported.
+- Multivolume archives and RAR 1.3 (and earlier) archives are not
+  supported.
+- Encryption: RAR 5.0 archives use AES-256, and RAR 4.x archives use
+  AES-128 (the RAR 2.9 method). rarkit does not decrypt files from RAR
+  2.x and earlier (unpack version below 29). They show `SKIP`.
+- A RAR 5.0 archive has a password check value, so rarkit knows at once
+  that a password is wrong. A RAR 4.x archive has no check value. A
+  wrong password then shows as bad data, and rarkit reports it as
+  exit code 11. An empty file in a RAR 4.x archive gives no error with
+  a wrong password, because there is no data to check.
+- A password has at most 127 characters.
 - RAR 4.x stores times in MS-DOS format: local time, 2-second steps,
   1980 to 2107.
 - RAR 4.x names: rarkit uses the Unicode name if the archive has one.

@@ -11,6 +11,7 @@
 #include "bytes.h"
 #include "fileio.h"
 #include "format.h"
+#include "rarcrypt.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -45,18 +46,40 @@ typedef struct block {
  */
 static rk_status read_block(rk_reader *r, block *b)
 {
-    uint8_t head[4 + 3];
+    uint8_t head[16];
     uint64_t size = 0;
-    size_t got, n, total;
+    size_t got, n, total, stored;
+    long long pos = r->next_block;
+    rk_cbc cbc;
     rk_cur c;
     uint64_t extra_size = 0;
 
     memset(b, 0, sizeof *b);
-    if (rk_fseek(r->fp, r->next_block, SEEK_SET))
+    if (rk_fseek(r->fp, pos, SEEK_SET))
         return RK_E_IO;
-    got = fread(head, 1, sizeof head, r->fp);
-    if (got == 0)
-        return RK_EOF;    /* no end of archive header */
+
+    /*
+     * Encrypted headers: a 16-byte IV, then the header in AES-256 CBC,
+     * padded to 16 bytes. The first 16 bytes give the size.
+     */
+    if (r->head_cbc) {
+        cbc = *r->head_cbc;
+        got = fread(cbc.iv, 1, 16, r->fp);
+        if (got == 0)
+            return RK_EOF;
+        pos += 16;
+        if (got < 16 || fread(head, 1, 16, r->fp) != 16)
+            return RK_E_FORMAT;
+        {
+            rk_cbc first = cbc;
+            rk_aes_cbc_decrypt(&first.aes, first.iv, head, 16);
+        }
+        got = 16;
+    } else {
+        got = fread(head, 1, 7, r->fp);
+        if (got == 0)
+            return RK_EOF;    /* no end of archive header */
+    }
     if (got < 5)
         return RK_E_FORMAT;
 
@@ -66,12 +89,15 @@ static rk_status read_block(rk_reader *r, block *b)
         return RK_E_FORMAT;
 
     total = 4 + n + (size_t)size;
-    b->buf = (uint8_t *)malloc(total);
+    stored = r->head_cbc ? (total + 15) & ~(size_t)15 : total;
+    b->buf = (uint8_t *)malloc(stored);
     if (!b->buf)
         return RK_E_NOMEM;
-    if (rk_fseek(r->fp, r->next_block, SEEK_SET) ||
-        fread(b->buf, 1, total, r->fp) != total)
+    if (rk_fseek(r->fp, pos, SEEK_SET) ||
+        fread(b->buf, 1, stored, r->fp) != stored)
         return RK_E_FORMAT;
+    if (r->head_cbc)
+        rk_aes_cbc_decrypt(&cbc.aes, cbc.iv, b->buf, stored);
 
     c.p = b->buf;
     c.end = b->buf + total;
@@ -97,7 +123,7 @@ static rk_status read_block(rk_reader *r, block *b)
     b->extra.end = c.end;
     b->extra.err = 0;
 
-    b->data_pos = r->next_block + (long long)total;
+    b->data_pos = pos + (long long)stored;
     r->next_block = b->data_pos + (long long)b->data_size;
     return RK_OK;
 }
@@ -136,6 +162,43 @@ static int64_t get_htime(rk_cur *c, uint64_t flags)
 }
 
 /*
+ * Decode the fields of a file encryption record or an archive
+ * encryption header: version, flags, KDF count, salt, then the IV (file
+ * records only) and the check value (flag 0x0001).
+ *   c      - the cursor, after the record type.
+ *   out    - receives the fields.
+ *   has_iv - nonzero for a file encryption record.
+ * Returns 0, or -1 for an unknown version or a short record.
+ */
+static int parse_crypt(rk_cur *c, rk_crypt *out, int has_iv)
+{
+    uint64_t version = rk_get_vint(c), flags = rk_get_vint(c);
+    const uint8_t *p;
+
+    memset(out, 0, sizeof *out);
+    out->method = RK_CRYPT_AES256;
+    out->kdf_count = rk_get_u8(c);
+    if (version != 0 || c->err)
+        return -1;
+    out->has_check = (flags & RK_CRYPT_PSWCHECK) != 0;
+    out->tweak = (flags & RK_CRYPT_TWEAK) != 0;
+    if (!(p = rk_get_bytes(c, 16)))
+        return -1;
+    memcpy(out->salt, p, 16);
+    if (has_iv) {
+        if (!(p = rk_get_bytes(c, 16)))
+            return -1;
+        memcpy(out->iv, p, 16);
+    }
+    if (out->has_check) {
+        if (!(p = rk_get_bytes(c, 12)))
+            return -1;
+        memcpy(out->check, p, 12);
+    }
+    return 0;
+}
+
+/*
  * Decode the extra area records of a file header.
  *   x - the extra area cursor.
  *   e - the entry to fill.
@@ -160,6 +223,8 @@ static rk_status parse_file_extra(rk_cur *x, rk_entry *e)
         switch (type) {
         case RK_FHEXTRA_CRYPT:
             e->encrypted = 1;
+            if (parse_crypt(&rec, &e->crypt, 1))
+                e->crypt.method = RK_CRYPT_OLD;   /* unknown version */
             break;
         case RK_FHEXTRA_HASH:
             if (rk_get_vint(&rec) == 0) { /* BLAKE2sp */
@@ -258,8 +323,23 @@ static rk_status rar5_read_main(rk_reader *r)
     rk_status st = read_block(r, &b);
 
     if (st == RK_OK) {
-        if (b.type == RK_HEAD_CRYPT) {
-            st = RK_E_UNSUPPORTED;  /* encrypted headers */
+        if (b.type == RK_HEAD_CRYPT && !r->head_cbc) {
+            /* Encrypted headers: make the key, then read the main header. */
+            rk_crypt info;
+            rk_keys k;
+            if (parse_crypt(&b.body, &info, 0))
+                st = RK_E_UNSUPPORTED;
+            else
+                st = rk_reader_keys(r, &info, &k);
+            if (st == RK_OK) {
+                r->head_cbc = (rk_cbc *)calloc(1, sizeof *r->head_cbc);
+                if (!r->head_cbc)
+                    st = RK_E_NOMEM;
+                else
+                    rk_aes_init(&r->head_cbc->aes, k.key, 32);
+            }
+            free(b.buf);
+            return st == RK_OK ? rar5_read_main(r) : st;
         } else if (b.type != RK_HEAD_MAIN) {
             st = RK_E_FORMAT;
         } else {
@@ -301,8 +381,10 @@ static rk_status rar5_read_entry(rk_reader *r, rk_entry *e)
 /* ============================================================== writing */
 
 /*
- * Write one header block.
- *   fp        - the archive stream, at the block position.
+ * Write one header block. With encrypted headers, each block after the
+ * archive encryption header is a random IV, then the block in AES-256
+ * CBC, padded with zeros to 16 bytes.
+ *   w         - the writer; its stream is at the block position.
  *   type      - RK_HEAD_*.
  *   data_width - 0 for no data area. Otherwise the smallest number of
  *                bytes for the data size field.
@@ -311,7 +393,7 @@ static rk_status rar5_read_entry(rk_reader *r, rk_entry *e)
  *   extra     - the extra area, or NULL.
  * Returns RK_OK, RK_E_IO, RK_E_NOMEM or RK_E_ARG (header too large).
  */
-static rk_status write_block(FILE *fp, uint64_t type, size_t data_width,
+static rk_status write_block(rk_writer *w, uint64_t type, size_t data_width,
                              uint64_t data_size, const rk_out *body,
                              const rk_out *extra)
 {
@@ -348,7 +430,23 @@ static rk_status write_block(FILE *fp, uint64_t type, size_t data_width,
         st = RK_E_ARG;
     else {
         rk_store_le32(full.data, rk_crc32(0, full.data + 4, full.len - 4));
-        st = rk_write_all(fp, full.data, full.len);
+        if (w->head_cbc && type != RK_HEAD_CRYPT) {
+            rk_cbc cbc = *w->head_cbc;
+            while (full.len % 16)
+                rk_put_u8(&full, 0);
+            if (full.err)
+                st = RK_E_NOMEM;
+            else if (rk_random(cbc.iv, 16))
+                st = RK_E_IO;
+            else
+                st = rk_write_all(w->fp, cbc.iv, 16);
+            if (st == RK_OK) {
+                rk_aes_cbc_encrypt(&cbc.aes, cbc.iv, full.data, full.len);
+                st = rk_write_all(w->fp, full.data, full.len);
+            }
+        } else {
+            st = rk_write_all(w->fp, full.data, full.len);
+        }
     }
     rk_out_free(&h);
     rk_out_free(&full);
@@ -356,22 +454,47 @@ static rk_status write_block(FILE *fp, uint64_t type, size_t data_width,
 }
 
 /* Write a block that has only one vint field (main and end headers). */
-static rk_status write_simple(FILE *fp, uint64_t type, uint64_t value)
+static rk_status write_simple(rk_writer *w, uint64_t type, uint64_t value)
 {
     rk_out body = { 0 };
     rk_status st;
     rk_put_vint(&body, value);
-    st = write_block(fp, type, 0, 0, &body, NULL);
+    st = write_block(w, type, 0, 0, &body, NULL);
     rk_out_free(&body);
     return st;
 }
 
-/* Write the signature and the main archive header. */
+/*
+ * Write the fields of an encryption record or header: version 0, flags
+ * (check value, and the tweak for file records), KDF count, salt, the IV
+ * (file records), and the check value.
+ */
+static void put_crypt(rk_out *o, const rk_crypt *c, const uint8_t *iv)
+{
+    rk_put_vint(o, 0);
+    rk_put_vint(o, RK_CRYPT_PSWCHECK | (iv ? RK_CRYPT_TWEAK : 0));
+    rk_put_u8(o, (uint8_t)c->kdf_count);
+    rk_put_bytes(o, c->salt, 16);
+    if (iv)
+        rk_put_bytes(o, iv, 16);
+    rk_put_bytes(o, c->check, 12);
+}
+
+/*
+ * Write the signature and the main archive header. With encrypted
+ * headers, the archive encryption header comes first.
+ */
 static rk_status rar5_write_main(rk_writer *w)
 {
     rk_status st = rk_write_all(w->fp, sig5, sizeof sig5);
+    if (st == RK_OK && w->head_cbc) {
+        rk_out body = { 0 };
+        put_crypt(&body, &w->crypt, NULL);
+        st = write_block(w, RK_HEAD_CRYPT, 0, 0, &body, NULL);
+        rk_out_free(&body);
+    }
     if (st == RK_OK)
-        st = write_simple(w->fp, RK_HEAD_MAIN,      /* archive flags */
+        st = write_simple(w, RK_HEAD_MAIN,      /* archive flags */
                           w->solid ? RK_MHFL_SOLID : 0);
     return st;
 }
@@ -404,6 +527,14 @@ static rk_status rar5_write_entry(rk_writer *w, const rk_entry *e)
     rk_put_vint(&body, name_len);
     rk_put_bytes(&body, e->name, name_len);
 
+    if (e->encrypted) {
+        rk_out rec = { 0 };
+        put_crypt(&rec, &e->crypt, e->crypt.iv);
+        rk_put_vint(&extra, 1 + rec.len);  /* type and fields */
+        rk_put_vint(&extra, RK_FHEXTRA_CRYPT);
+        rk_put_bytes(&extra, rec.data, rec.len);
+        rk_out_free(&rec);
+    }
     if (e->has_blake2) {
         rk_put_vint(&extra, 1 + 1 + 32);  /* type, hash type, digest */
         rk_put_vint(&extra, RK_FHEXTRA_HASH);
@@ -421,7 +552,7 @@ static rk_status rar5_write_entry(rk_writer *w, const rk_entry *e)
      * less than 2 times the file size plus 64 KB (pack_rar5.c: at most
      * 15 bits for each byte, plus block headers and tables).
      */
-    st = write_block(w->fp, RK_HEAD_FILE,
+    st = write_block(w, RK_HEAD_FILE,
                      e->method ? rk_vint_len(e->unpacked_size * 2 + 0x10000) : 1,
                      e->packed_size, &body, &extra);
     rk_out_free(&body);
@@ -432,7 +563,7 @@ static rk_status rar5_write_entry(rk_writer *w, const rk_entry *e)
 /* Write the end of archive header. */
 static rk_status rar5_write_end(rk_writer *w)
 {
-    return write_simple(w->fp, RK_HEAD_END, 0);  /* end of archive flags */
+    return write_simple(w, RK_HEAD_END, 0);  /* end of archive flags */
 }
 
 const rk_format_ops rk_rar5_ops = {

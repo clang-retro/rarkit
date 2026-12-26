@@ -46,14 +46,18 @@ static int store_accepts(const rk_entry *e)
     return e->method == 0;
 }
 
-/* Store codec: the data area is the unpacked data. */
+/*
+ * Store codec: the data area is the unpacked data. Encrypted data is
+ * padded to 16 bytes, so only the unpacked size is copied.
+ */
 static rk_status store_unpack(const rk_unpack_args *a)
 {
     const rk_entry *e = a->entry;
-    if (!e->size_unknown && e->packed_size != e->unpacked_size)
+    uint64_t n = e->encrypted ? e->unpacked_size : e->packed_size;
+    if (!e->size_unknown &&
+        (e->encrypted ? e->packed_size < n : e->packed_size != n))
         return RK_E_FORMAT;
-    return copy_exact(a->in, a->in_ctx, e->packed_size,
-                      (rk_write_fn)a->out, a->out_ctx);
+    return copy_exact(a->in, a->in_ctx, n, (rk_write_fn)a->out, a->out_ctx);
 }
 
 /* Store codec: copy the source to the archive without change. */

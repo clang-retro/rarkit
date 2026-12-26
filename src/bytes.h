@@ -66,6 +66,7 @@ void rk_put_vint(rk_out *o, uint64_t v);
  *   width - the smallest number of bytes, 1 to RK_VINT_MAX.
  */
 void rk_put_vint_width(rk_out *o, uint64_t v, size_t width);
+void rk_put_u8(rk_out *o, uint8_t v);
 void rk_put_u32(rk_out *o, uint32_t v);
 void rk_put_u64(rk_out *o, uint64_t v);
 void rk_put_bytes(rk_out *o, const void *p, size_t n);

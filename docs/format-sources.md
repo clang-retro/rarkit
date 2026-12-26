@@ -204,3 +204,35 @@ coder. These facts come from the AI assistant's own knowledge (source
 | In a solid archive, a RAR 2.0 table change can follow the last symbol of a file | `src/codec_rar2.c` | A, not seen in the test archives |
 | Names that are not UTF-8 use code page 437 | `src/rar4.c` | Assumption: the usual MS-DOS character set. Not in T4 |
 | Code page 437 to Unicode table | `src/rar4.c` | S: IBM code page 437, table made with Python's `cp437` codec |
+
+## Encryption
+
+The test archives with a known password are in `tests/corpus`:
+`rarfile/rar5-psw.rar`, `rar5-hpsw.rar`, `rar5-psw-blake.rar`,
+`rar3-comment-psw.rar` and `rar3-comment-hpsw.rar` (password
+`password`), and the libarchive `test_read_format_rar_encryption_*.rar`
+files (password `12345678`). "Corpus" in a row means that rarkit
+decrypts these archives with the fact, and that each file checksum is
+correct.
+
+| Fact | Code | Source |
+|------|------|--------|
+| RAR 5.0 archive encryption header (type 4): version, flags, KDF count, salt (16), check value (12) | `src/rar5.c` | T, "Archive encryption header" |
+| After that header, each header is a 16-byte IV, then the header in AES-256, padded to 16 bytes | `src/rar5.c` | T, "Archive encryption header" |
+| File encryption record (extra type 1): version, flags (1 check value, 2 tweaked checksums), KDF count, salt (16), IV (16), check value (12) | `src/rar5.c` | T, "File encryption record" |
+| Version 0 is AES-256; the KDF count is the binary log of the PBKDF2 iteration count | `src/rar5.c` | T |
+| PBKDF2 uses HMAC-SHA256 and the UTF-8 password. The key is the output after 2^count iterations; the checksum key after 16 more; the check value after 32 more, folded to 8 bytes with XOR (byte i into byte i mod 8) | `src/rarcrypt.c` | A; corpus |
+| The last 4 bytes of the check value are the first 4 bytes of the SHA-256 of the first 8 | `src/rarcrypt.c` | T says "additional checksum"; the hash is A; corpus |
+| File data is AES-256 CBC with the record IV, padded with zeros to 16 bytes. The packed size includes the padding | `src/reader.c`, `src/writer.c` | A; corpus |
+| Tweaked CRC32: HMAC-SHA256 of the CRC (4 bytes, little-endian) with the checksum key, folded to 32 bits with XOR. Tweaked BLAKE2sp: HMAC-SHA256 of the hash | `src/rarcrypt.c` | T says the checksums change with the key; the method is A; corpus (`rar5-psw.rar`, `rar5-psw-blake.rar`) |
+| RAR 4.x: file flag 0x0004 means an encrypted file; flag 0x0400 means an 8-byte salt after the name | `src/rar4.c` | T4, "File header" |
+| RAR 4.x archive flag 0x0080: headers after the archive header are encrypted. Each block starts with an 8-byte salt, then the block in AES, padded to 16 bytes | `src/rar4.c` | T4 for the flag; the block layout is A; corpus (`rar3-comment-hpsw.rar`, `test_read_format_rar_encryption_header.rar`) |
+| RAR 2.9 to 4.x key (unpack version 29 and later): SHA-1 over 0x40000 rounds of the UTF-16LE password, the salt and a 3-byte little-endian round number. Byte 19 of a copy of the hash at each 0x4000th round is one IV byte. The AES-128 key is the first 16 bytes of the hash, with each 32-bit word byte-swapped | `src/rarcrypt.c` | A; corpus |
+| SHA-1, SHA-256 | `src/crypto.c` | S: FIPS 180-4 |
+| HMAC | `src/crypto.c` | S: RFC 2104 |
+| PBKDF2 | `src/crypto.c` | S: RFC 8018 |
+| AES and CBC | `src/crypto.c` | S: FIPS 197, NIST SP 800-38A |
+| The RAR 1.5 to 2.0 ciphers (unpack versions below 29) are not supported | `src/rar4.c` | Decision; `rar202-comment-psw.rar` shows `SKIP` |
+| 7-Zip 25.01 extracts rarkit archives made with `-p` and `-hp` in both formats, and detects a wrong password | `tests/roundtrip.sh` | O: modes enc5, enc5h, enc4, enc4h |
+| A RAR 4.x archive has no check value, so a wrong password gives bad data. rarkit reports a checksum or data error in an encrypted RAR 4.x file as a password error | `src/reader.c` | Decision |
+| A wrong password on an empty RAR 4.x file gives no error, because there is no data to check | `tests/corpus/expect.txt` | O: `rar3-comment-psw.rar` with `-pwrong` |

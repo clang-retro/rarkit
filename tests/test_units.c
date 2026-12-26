@@ -11,6 +11,8 @@
 
 #include "../src/bytes.h"
 #include "../src/codec.h"
+#include "../src/crypto.h"
+#include "../src/rarcrypt.h"
 #include "../src/lzpack.h"
 #include "rarkit/rar5.h"
 
@@ -421,12 +423,115 @@ static void test_pack(void)
     free(d);
 }
 
+/* Decode a hex string into bytes. */
+static void unhex(const char *hex, uint8_t *out)
+{
+    size_t i;
+    for (i = 0; hex[2 * i]; i++) {
+        unsigned v;
+        sscanf(hex + 2 * i, "%2x", &v);
+        out[i] = (uint8_t)v;
+    }
+}
+
+/* Return 1 if bytes are equal to a hex string. */
+static int same_hex(const uint8_t *data, const char *hex)
+{
+    uint8_t want[64];
+    size_t n = strlen(hex) / 2;
+    unhex(hex, want);
+    return memcmp(data, want, n) == 0;
+}
+
+/*
+ * Cryptography: published test vectors for SHA-1 and SHA-256 (FIPS
+ * 180), HMAC-SHA256 (RFC 4231 case 2), PBKDF2-HMAC-SHA256 (RFC 7914),
+ * AES (FIPS 197 appendix C), and the RAR key functions. The RAR values
+ * come from Python hashlib, and from keys that decrypt archives from the
+ * corpus.
+ */
+static void test_crypto(void)
+{
+    uint8_t out[32], block[16], key[32], iv[16], buf[48];
+    uint8_t pk[3][32], salt[16];
+    static const uint32_t counts[1] = { 1 };
+    rk_sha1 s1;
+    rk_sha256 s256;
+    rk_aes aes;
+    rk_keys k;
+    unsigned i;
+
+    rk_sha1_init(&s1);
+    rk_sha1_update(&s1, "abc", 3);
+    rk_sha1_final(&s1, out);
+    CHECK(same_hex(out, "a9993e364706816aba3e25717850c26c9cd0d89d"), "sha1");
+
+    rk_sha256_init(&s256);
+    rk_sha256_update(&s256, "abc", 3);
+    rk_sha256_final(&s256, out);
+    CHECK(same_hex(out, "ba7816bf8f01cfea414140de5dae2223"
+                        "b00361a396177a9cb410ff61f20015ad"), "sha256");
+
+    rk_hmac_sha256((const uint8_t *)"Jefe", 4,
+                   (const uint8_t *)"what do ya want for nothing?", 28, out);
+    CHECK(same_hex(out, "5bdcc146bf60754e6a042426089575c7"
+                        "5a003f089d2739839dec58b964ec3843"), "hmac-sha256");
+
+    rk_pbkdf2_sha256((const uint8_t *)"passwd", 6, (const uint8_t *)"salt",
+                     4, counts, 1, pk);
+    CHECK(same_hex(pk[0], "55ac046e56e3089fec1691c22544b605"
+                          "f94185216dde0465e68b9d57c20dacbc"), "pbkdf2");
+
+    for (i = 0; i < 32; i++)
+        key[i] = (uint8_t)i;
+    unhex("00112233445566778899aabbccddeeff", block);
+    rk_aes_init(&aes, key, 16);
+    rk_aes_encrypt(&aes, block, block);
+    CHECK(same_hex(block, "69c4e0d86a7b0430d8cdb78070b4c55a"), "aes-128");
+    rk_aes_decrypt(&aes, block, block);
+    CHECK(same_hex(block, "00112233445566778899aabbccddeeff"), "aes-128 dec");
+    rk_aes_init(&aes, key, 32);
+    rk_aes_encrypt(&aes, block, block);
+    CHECK(same_hex(block, "8ea2b7ca516745bfeafc49904b496089"), "aes-256");
+
+    /* CBC: three blocks out and back, with the IV moved forward. */
+    for (i = 0; i < sizeof buf; i++)
+        buf[i] = (uint8_t)(i * 7);
+    memset(iv, 0x5A, 16);
+    rk_aes_cbc_encrypt(&aes, iv, buf, sizeof buf);
+    memset(iv, 0x5A, 16);
+    rk_aes_cbc_decrypt(&aes, iv, buf, 32);
+    rk_aes_cbc_decrypt(&aes, iv, buf + 32, 16);
+    for (i = 0; i < sizeof buf && buf[i] == (uint8_t)(i * 7); i++)
+        ;
+    CHECK(i == sizeof buf, "aes cbc round trip");
+
+    /* RAR 5.0 keys: PBKDF2 at 2^15, 2^15 + 16 and 2^15 + 32 rounds. */
+    for (i = 0; i < 16; i++)
+        salt[i] = (uint8_t)i;
+    CHECK(rk_crypt_keys(NULL, "password", RK_CRYPT_AES256, 15, salt, &k) ==
+          RK_OK, "rar5 keys");
+    CHECK(same_hex(k.key, "345bf51b5fe7f1716cfac8af9de4f57d"
+                          "7ceba914be4ebc8a6afbfe88678a10e8"), "rar5 key");
+    CHECK(same_hex(k.hash_key, "c9399711eeb4f7ca765fe95e8dfdb3cd"
+                               "89deb389b62cd0bc0bdb338c21da853a"),
+          "rar5 hash key");
+
+    /* RAR 3.x keys: from the libarchive archive with "12345678". */
+    unhex("4f03bcd9d6164cdf", salt);
+    CHECK(rk_crypt_keys(NULL, "12345678", RK_CRYPT_AES128, 0, salt, &k) ==
+          RK_OK, "rar3 keys");
+    CHECK(same_hex(k.key, "dd612989b64e6ae2b654c039e14502e0"), "rar3 key");
+    CHECK(same_hex(k.iv, "632d555f44c899d06e7ee165eb4405e0"), "rar3 iv");
+}
+
 int main(void)
 {
     test_vint();
     test_vint_width();
     test_crc32();
     test_blake2sp();
+    test_crypto();
     test_huff_lengths();
     test_pack();
     test_solid();

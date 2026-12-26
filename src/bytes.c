@@ -149,6 +149,11 @@ void rk_store_le32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)(v >> 24);
 }
 
+void rk_put_u8(rk_out *o, uint8_t v)
+{
+    rk_put_bytes(o, &v, 1);
+}
+
 void rk_put_u32(rk_out *o, uint32_t v)
 {
     uint8_t b[4];

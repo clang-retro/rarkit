@@ -13,6 +13,7 @@
 #include "rarkit/rar5.h"
 #include "fileio.h"
 #include "format.h"
+#include "rarcrypt.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,53 @@ rk_status rk_writer_set_solid(rk_writer *w, int solid)
     return w->ops->write_main(w);
 }
 
+rk_status rk_writer_set_password(rk_writer *w, const char *password,
+                                 int headers)
+{
+    size_t n = password ? strlen(password) : 0;
+    rk_crypt *c = &w->crypt;
+    rk_keys k;
+    rk_status st;
+
+    if (w->count > 0 || n == 0 || n > 4 * 127 || w->password)
+        return RK_E_ARG;
+    w->password = (char *)malloc(n + 1);
+    w->keys = (rk_keycache *)calloc(1, sizeof *w->keys);
+    if (!w->password || !w->keys)
+        return RK_E_NOMEM;
+    memcpy(w->password, password, n + 1);
+
+    /* One salt for the archive, so that the slow keys are made once. */
+    memset(c, 0, sizeof *c);
+    c->method = w->format == RK_FORMAT_RAR5 ? RK_CRYPT_AES256 : RK_CRYPT_AES128;
+    c->kdf_count = w->format == RK_FORMAT_RAR5 ? RK_RAR5_KDF_DEFAULT : 0;
+    if (rk_random(c->salt, c->method == RK_CRYPT_AES256 ? 16 : RK_RAR3_SALT_LEN))
+        return RK_E_IO;
+    st = rk_crypt_keys(w->keys, password, c->method, c->kdf_count, c->salt, &k);
+    if (st != RK_OK)
+        return st;
+    if (c->method == RK_CRYPT_AES256) {
+        rk_rar5_check_value(&k, c->check);
+        c->has_check = 1;
+        c->tweak = 1;
+    }
+
+    /* The main header changes for encrypted headers: write it again. */
+    w->encrypt_headers = headers != 0;
+    if (headers) {
+        w->head_cbc = (rk_cbc *)calloc(1, sizeof *w->head_cbc);
+        if (!w->head_cbc)
+            return RK_E_NOMEM;
+        rk_cbc_init(w->head_cbc, c, &k);
+    }
+    memset(&k, 0, sizeof k);
+    if (w->start < 0 || rk_fseek(w->fp, w->start, SEEK_SET))
+        return RK_E_IO;
+    return w->ops->write_main(w);
+}
+
+#define ENC_BUF 65536   /* packed bytes encrypted at a time */
+
 /* Return the codec that compresses the files of the archive. */
 static const rk_codec *pack_codec(const rk_writer *w)
 {
@@ -62,6 +110,10 @@ static const rk_codec *pack_codec(const rk_writer *w)
 /* State for writing one data area and computing the checksums. */
 typedef struct pack_ctx {
     FILE        *fp;
+    rk_cbc      *cbc;       /* set for encrypted data */
+    uint8_t      ebuf[ENC_BUF];  /* packed bytes not yet encrypted */
+    size_t       elen;
+    uint64_t     written;   /* bytes written to the archive */
     rk_source_fn source;
     void        *source_ctx;
     uint32_t     crc;
@@ -82,11 +134,50 @@ static long pack_source(void *ctx, void *buf, size_t len)
     return got;
 }
 
-/* Write packed bytes to the archive. */
+/* Encrypt the whole blocks in the buffer and write them. */
+static int pack_flush(pack_ctx *p)
+{
+    size_t n = p->elen & ~(size_t)15;
+    rk_aes_cbc_encrypt(&p->cbc->aes, p->cbc->iv, p->ebuf, n);
+    if (rk_write_all(p->fp, p->ebuf, n) != RK_OK)
+        return -1;
+    memmove(p->ebuf, p->ebuf + n, p->elen - n);
+    p->elen -= n;
+    p->written += n;
+    return 0;
+}
+
+/* Write packed bytes to the archive, encrypted if a key is set. */
 static int pack_write(void *ctx, const void *data, size_t len)
 {
     pack_ctx *p = (pack_ctx *)ctx;
-    return rk_write_all(p->fp, data, len) == RK_OK ? 0 : -1;
+    const uint8_t *d = (const uint8_t *)data;
+    if (!p->cbc) {
+        p->written += len;
+        return rk_write_all(p->fp, data, len) == RK_OK ? 0 : -1;
+    }
+    while (len > 0) {
+        size_t take = ENC_BUF - p->elen < len ? ENC_BUF - p->elen : len;
+        memcpy(p->ebuf + p->elen, d, take);
+        p->elen += take;
+        d += take;
+        len -= take;
+        if (p->elen == ENC_BUF && pack_flush(p))
+            return -1;
+    }
+    return 0;
+}
+
+/* Pad the encrypted data with zeros to a whole block, and write it. */
+static int pack_finish(pack_ctx *p)
+{
+    size_t pad;
+    if (!p->cbc || p->elen == 0)
+        return 0;
+    pad = (16 - p->elen % 16) % 16;
+    memset(p->ebuf + p->elen, 0, pad);
+    p->elen += pad;
+    return pack_flush(p);
 }
 
 /*
@@ -102,10 +193,22 @@ static rk_status copy_data(rk_writer *w, rk_entry *e,
     pack_ctx *p = (pack_ctx *)calloc(1, sizeof *p);
     const rk_codec *codec = e->method ? pack_codec(w) : &rk_codec_store;
     rk_pack_args args;
+    rk_keys k;
+    rk_cbc cbc;
     rk_status st;
 
     if (!p)
         return RK_E_NOMEM;
+    if (e->encrypted) {
+        st = rk_crypt_keys(w->keys, w->password, e->crypt.method,
+                           e->crypt.kdf_count, e->crypt.salt, &k);
+        if (st != RK_OK) {
+            free(p);
+            return st;
+        }
+        rk_cbc_init(&cbc, &e->crypt, &k);
+        p->cbc = &cbc;
+    }
     p->fp = w->fp;
     p->source = source;
     p->source_ctx = ctx;
@@ -126,12 +229,20 @@ static rk_status copy_data(rk_writer *w, rk_entry *e,
         args.solid = e->solid;
     }
     st = codec->pack(&args);
-    e->packed_size = args.packed;
+    if (st == RK_OK && pack_finish(p))
+        st = RK_E_IO;
+    e->packed_size = p->written;
     if (st == RK_OK) {
-        e->data_crc = p->crc;
-        if (p->use_blake2)
+        /* RAR 5.0 changes the checksums of encrypted files with the key. */
+        int tweak = e->encrypted && e->crypt.tweak;
+        e->data_crc = tweak ? rk_rar5_tweak_crc(&k, p->crc) : p->crc;
+        if (p->use_blake2) {
             rk_blake2sp_final(&p->b2, e->blake2);
+            if (tweak)
+                rk_rar5_tweak_hash(&k, e->blake2, e->blake2);
+        }
     }
+    memset(&k, 0, sizeof k);
     free(p);
     return st;
 }
@@ -157,9 +268,19 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
     e->has_crc = !e->is_dir && !e->has_blake2;
     e->data_crc = 0;
     memset(e->blake2, 0, sizeof e->blake2);
+    memset(&e->crypt, 0, sizeof e->crypt);
     if (e->is_dir)
         e->unpacked_size = 0;
     e->packed_size = e->unpacked_size;
+
+    /* Encrypted files: AES blocks of 16 bytes, and a new IV for each. */
+    if (w->password && !e->is_dir) {
+        e->encrypted = 1;
+        e->crypt = w->crypt;
+        if (e->crypt.method == RK_CRYPT_AES256 && rk_random(e->crypt.iv, 16))
+            return RK_E_IO;
+        e->packed_size = (e->unpacked_size + 15) & ~(uint64_t)15;
+    }
 
     /*
      * Compressed files: method = level, and the smallest dictionary that
@@ -226,8 +347,21 @@ rk_status rk_writer_close(rk_writer *w)
 
     pack_codec(w)->free_pack_state(w->pack_state);
     w->pack_state = NULL;
+
+    /* The end header is encrypted too, so wipe the keys after it. */
     st = w->ops->write_end(w);
     if (st == RK_OK && fflush(w->fp))
         st = RK_E_IO;
+    if (w->password) {
+        memset(w->password, 0, strlen(w->password));
+        free(w->password);
+        w->password = NULL;
+    }
+    if (w->keys)
+        memset(w->keys, 0, sizeof *w->keys);
+    free(w->keys);
+    free(w->head_cbc);
+    w->keys = NULL;
+    w->head_cbc = NULL;
     return st;
 }

@@ -24,7 +24,11 @@
 #endif
 
 /* Exit codes. */
-enum { EXIT_OK = 0, EXIT_WARN = 1, EXIT_FATAL = 2, EXIT_CRC = 3, EXIT_USAGE = 7 };
+enum { EXIT_OK = 0, EXIT_WARN = 1, EXIT_FATAL = 2, EXIT_CRC = 3, EXIT_USAGE = 7,
+       EXIT_PASSWORD = 11 };
+
+/* The password of the -p option, or NULL. */
+static const char *password;
 
 /* Show the command summary and return the usage exit code. */
 static int usage(void)
@@ -32,16 +36,20 @@ static int usage(void)
     fputs("rarkit - archiver for the RAR 1.5 to 5.0 formats\n"
           "\n"
           "usage:\n"
-          "  rarkit a [-4] [-b] [-mN] [-s] archive.rar path...  create an archive\n"
-          "  rarkit l archive.rar               list the contents\n"
-          "  rarkit t archive.rar               test the checksums\n"
-          "  rarkit x [-y] archive.rar [dir]    extract the files\n"
+          "  rarkit a [-4] [-b] [-mN] [-s] [-pPW|-hpPW] archive.rar path...\n"
+          "                                       create an archive\n"
+          "  rarkit l [-pPW] archive.rar          list the contents\n"
+          "  rarkit t [-pPW] archive.rar          test the checksums\n"
+          "  rarkit x [-y] [-pPW] archive.rar [dir]  extract the files\n"
           "\n"
           "  -4  write the RAR 1.5 to 4.x format, not RAR 5.0\n"
           "  -b  store BLAKE2sp checksums, not CRC32 (RAR 5.0 only)\n"
           "  -mN compression level: 0 store, 1 fastest to 5 smallest,\n"
           "      3 if not given\n"
           "  -s  solid archive: smaller for many similar files\n"
+          "  -pPW  password PW: encrypt the file data (a), or read\n"
+          "        encrypted files and headers (l, t, x)\n"
+          "  -hpPW password PW: encrypt the file data and the headers\n"
           "  -y  replace files that exist\n", stderr);
     return EXIT_USAGE;
 }
@@ -211,7 +219,7 @@ static int cmd_add(int argc, char **argv)
     rk_hash hash = RK_HASH_CRC32;
     rk_format format = RK_FORMAT_RAR5;
     FILE *fp;
-    int i = 0, level = -1, solid = 0;
+    int i = 0, level = -1, solid = 0, headers = 0;
     rk_status st;
 
     for (; i < argc && argv[i][0] == '-'; i++) {
@@ -221,6 +229,11 @@ static int cmd_add(int argc, char **argv)
             format = RK_FORMAT_RAR4;
         else if (strcmp(argv[i], "-s") == 0)
             solid = 1;
+        else if (strncmp(argv[i], "-hp", 3) == 0 && argv[i][3]) {
+            password = argv[i] + 3;
+            headers = 1;
+        } else if (strncmp(argv[i], "-p", 2) == 0 && argv[i][2])
+            password = argv[i] + 2;
         else if (strncmp(argv[i], "-m", 2) == 0 && argv[i][2] >= '0' &&
                  argv[i][2] <= '5' && argv[i][3] == 0)
             level = argv[i][2] - '0';
@@ -252,6 +265,8 @@ static int cmd_add(int argc, char **argv)
         st = rk_writer_set_level(&a.w, level);
     if (st == RK_OK && solid)
         st = rk_writer_set_solid(&a.w, 1);
+    if (st == RK_OK && password)
+        st = rk_writer_set_password(&a.w, password, headers);
     for (; st == RK_OK && i < argc; i++)
         if (add_path(&a, argv[i]))
             st = a.fatal;
@@ -292,12 +307,12 @@ static int for_each_entry(const char *path, entry_fn fn, void *ctx)
         fprintf(stderr, "rarkit: cannot open %s\n", path);
         return EXIT_FATAL;
     }
-    st = rk_reader_open(&r, fp);
-    if (st == RK_E_UNSUPPORTED) {
-        fprintf(stderr, "rarkit: %s: archives with encrypted headers "
-                "are not supported\n", path);
+    st = rk_reader_open_password(&r, fp, password);
+    if (st == RK_E_PASSWORD) {
+        fprintf(stderr, "rarkit: %s: the headers are encrypted: %s\n",
+                path, password ? "wrong password" : "give the password (-p)");
         fclose(fp);
-        return EXIT_FATAL;
+        return EXIT_PASSWORD;
     }
     while (st == RK_OK) {
         st = rk_reader_next(&r, &e);
@@ -334,9 +349,26 @@ static int list_entry(void *ctx, rk_reader *r, rk_entry *e)
     return EXIT_OK;
 }
 
+/*
+ * Take the -p option of the read commands.
+ *   argc, argv - the arguments after the command.
+ *   i          - the first argument; moves past -p.
+ */
+static void take_password(int argc, char **argv, int *i)
+{
+    if (*i < argc && strncmp(argv[*i], "-p", 2) == 0 && argv[*i][2]) {
+        password = argv[*i] + 2;
+        (*i)++;
+    }
+}
+
 /* The "l" command. */
 static int cmd_list(int argc, char **argv)
 {
+    int i = 0;
+    take_password(argc, argv, &i);
+    argc -= i;
+    argv += i;
     if (argc != 1)
         return usage();
     printf("%12s %12s %-7s %-16s %s\n", "Size", "Packed", "Method", "Modified (UTC)", "Name");
@@ -359,6 +391,8 @@ static int report(const rk_entry *e, rk_status st)
         return EXIT_WARN;
     }
     printf("ERROR   %s: %s\n", e->name, rk_strerror(st));
+    if (st == RK_E_PASSWORD)
+        return EXIT_PASSWORD;
     return st == RK_E_CRC ? EXIT_CRC : EXIT_FATAL;
 }
 
@@ -378,6 +412,10 @@ static int test_entry(void *ctx, rk_reader *r, rk_entry *e)
 /* The "t" command. */
 static int cmd_test(int argc, char **argv)
 {
+    int i = 0;
+    take_password(argc, argv, &i);
+    argc -= i;
+    argv += i;
     if (argc != 1)
         return usage();
     return for_each_entry(argv[0], test_entry, NULL);
@@ -525,9 +563,13 @@ static int cmd_extract(int argc, char **argv)
     int i = 0;
 
     x.overwrite = 0;
-    if (i < argc && strcmp(argv[i], "-y") == 0) {
-        x.overwrite = 1;
-        i++;
+    for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
+        if (strcmp(argv[i], "-y") == 0)
+            x.overwrite = 1;
+        else if (strncmp(argv[i], "-p", 2) == 0 && argv[i][2])
+            password = argv[i] + 2;
+        else
+            return usage();
     }
     if (argc - i < 1 || argc - i > 2)
         return usage();
