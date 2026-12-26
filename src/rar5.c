@@ -304,13 +304,14 @@ static rk_status rar5_read_entry(rk_reader *r, rk_entry *e)
  * Write one header block.
  *   fp        - the archive stream, at the block position.
  *   type      - RK_HEAD_*.
- *   has_data  - nonzero to write the data size field.
- *   data_size - the data area size.
+ *   data_width - 0 for no data area. Otherwise the smallest number of
+ *                bytes for the data size field.
+ *   data_size  - the data area size.
  *   body      - the type-specific fields.
  *   extra     - the extra area, or NULL.
  * Returns RK_OK, RK_E_IO, RK_E_NOMEM or RK_E_ARG (header too large).
  */
-static rk_status write_block(FILE *fp, uint64_t type, int has_data,
+static rk_status write_block(FILE *fp, uint64_t type, size_t data_width,
                              uint64_t data_size, const rk_out *body,
                              const rk_out *extra)
 {
@@ -322,7 +323,7 @@ static rk_status write_block(FILE *fp, uint64_t type, int has_data,
 
     if (extra_len)
         flags |= RK_HFL_EXTRA;
-    if (has_data)
+    if (data_width)
         flags |= RK_HFL_DATA;
 
     /* Header data: from the type field to the end of the extra area. */
@@ -330,8 +331,8 @@ static rk_status write_block(FILE *fp, uint64_t type, int has_data,
     rk_put_vint(&h, flags);
     if (extra_len)
         rk_put_vint(&h, extra_len);
-    if (has_data)
-        rk_put_vint(&h, data_size);
+    if (data_width)
+        rk_put_vint_width(&h, data_size, data_width);
     rk_put_bytes(&h, body->data, body->len);
     if (extra_len)
         rk_put_bytes(&h, extra->data, extra_len);
@@ -396,7 +397,7 @@ static rk_status rar5_write_entry(rk_writer *w, const rk_entry *e)
         rk_put_u32(&body, (uint32_t)e->mtime);
     if (e->has_crc)
         rk_put_u32(&body, e->data_crc);
-    rk_put_vint(&body, 0);  /* compression: version 0, method 0 (store) */
+    rk_put_vint(&body, e->method ? e->priv : 0);  /* compression info */
     rk_put_vint(&body, e->host_os == RK_HOST_UNIX ? RK5_HOST_UNIX
                                                   : RK5_HOST_WINDOWS);
     rk_put_vint(&body, name_len);
@@ -412,8 +413,16 @@ static rk_status rar5_write_entry(rk_writer *w, const rk_entry *e)
     /*
      * Directories also get a data size field with the value 0. bsdtar
      * needs it (see docs/format-sources.md).
+     *
+     * The packed size of a compressed file is known only after the data.
+     * Its field gets room for the largest packed size, so that the
+     * second write of the header has the same length. The packed data is
+     * less than 2 times the file size plus 64 KB (pack_rar5.c: at most
+     * 15 bits for each byte, plus block headers and tables).
      */
-    st = write_block(w->fp, RK_HEAD_FILE, 1, e->packed_size, &body, &extra);
+    st = write_block(w->fp, RK_HEAD_FILE,
+                     e->method ? rk_vint_len(e->unpacked_size * 2 + 0x10000) : 1,
+                     e->packed_size, &body, &extra);
     rk_out_free(&body);
     rk_out_free(&extra);
     return st;

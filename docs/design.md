@@ -116,6 +116,46 @@ The PPMd model keeps its memory as one heap of 12-byte units, with
 heap is full, so the decoder must use the same layout. All fields are
 read and written with `memcpy`, so the layout is the same on each host.
 
+### RAR 5.0 encoder
+
+`pack_rar5.c` writes the stream that `codec_rar5.c` reads. The level
+selects the search and the parse:
+
+| Level | Match finder | Parse |
+|-------|--------------|-------|
+| 1 | hash chains, 4 steps | greedy: the best token at each position |
+| 2 | hash chains, 16 steps | lazy: a literal first if the next position has a better match |
+| 3 | binary trees, 8 steps | price-based |
+| 4 | binary trees, 32 steps | price-based |
+| 5 | binary trees, 96 steps | price-based |
+
+Parts:
+
+- `lzpack.c` has the parts that other encoders can use: a bit writer,
+  length-limited Huffman code lengths (the counts are halved until the
+  longest code is 15 bits or less), and the match finder.
+- The match finder keeps two dictionaries of data in a buffer, and moves
+  the older one out when the buffer is full. Positions go in hash chains
+  or in binary trees on a hash of 4 bytes. A small table gives the
+  newest position for 3 bytes, for near 3-byte matches. The binary trees
+  hold the positions in byte order, so a search finds each longer match
+  in few steps. The tree finder costs 8 times the dictionary in memory.
+- Tokens: literal, new match, match at one of the last four distances,
+  and "repeat the last match". The encoder keeps the same distance
+  history as the decoder.
+- The price-based parse takes 4096 positions at a time. For each
+  position it finds the cheapest list of tokens that reaches it, by the
+  bit prices of the symbols. A match of the nice length or longer ends
+  the span at once, so long runs are fast.
+- Blocks are made of chunks of 4096 tokens. A chunk joins the open block
+  if one block costs fewer bits than two (with their tables); otherwise
+  the open block is written. The prices come from the counts of the
+  last chunk.
+- The packed size of a file is known only after the data. The size
+  field of the header has room for 2 times the file size plus 64 KB,
+  with extra zero vint groups, so the header has the same length when
+  it is written again.
+
 ### How the writer gets the checksums
 
 The checksum of a file is known only after the file is read. The writer
@@ -139,8 +179,8 @@ fields have a fixed size. Thus the output must be seekable.
 
 | Test | What it checks |
 |------|----------------|
-| `units` | vint encoding, CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces. |
-| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, empty directory), archives it as RAR 5.0 with CRC32, RAR 5.0 with BLAKE2sp and RAR 4.x, and extracts it with rarkit and with each installed outside reader (bsdtar, 7z, unrar). Each result must be equal to the source. A changed data byte must give exit code 3. |
+| `units` | vint encoding (also with extra width), CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces, Huffman code lengths at the 15-bit limit, and the RAR 5.0 encoder at each level (1 byte, zeros, mixed repeats) with the decoder. |
+| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, text, empty directory), archives it as RAR 5.0 stored, compressed with `-m1`, `-m3` and `-m5` (with BLAKE2sp), and as RAR 4.x. It extracts each archive with rarkit and with each installed outside reader: bsdtar; 7z if it has the RAR codec; unrar for stored archives only. Each result must be equal to the source. A changed data byte must give exit code 3 (or 2 in compressed data). |
 | `unsafe-names` | Names with `..`, a leading `/` or empty parts are not extracted. |
 | `wild` (not in CI) | `tests/wild/run.sh build/rarkit` downloads 12 archives from 1990s file archives (SAC, CD-ROM collections at textfiles.com), checks their SHA-256 and runs `rarkit t`. The archives are not in the repository because their licenses do not let us copy them. |
 | `corpus` | `rarkit t` on 71 archives from the libarchive and rarfile test data, made by RAR. Each gives its expected exit code. Some archives are damaged on purpose. |
@@ -170,6 +210,31 @@ unpacks about 43 MB/s (2 MB of OS/2 programs).
 The RAR 2.9 decoder unpacks a 230 MB text file (LZ and PPM blocks) in
 1.0 s, and 1 MB of random data in PPM blocks in 24 ms (about 45 MB/s;
 PPM is the slow case).
+
+RAR 5.0 compression, on a set of 12.8 MB: C source (193 KB), an x86-64
+program (76 KB), a shared library (5.4 MB), random data (300 KB), a
+number list (2 MB) and English text (4.8 MB). Each file is a separate
+archive; the time includes process start. gzip and xz are for
+comparison.
+
+| Tool | Size | Time |
+|------|------|------|
+| `rarkit a -m1` | 3,892,235 | 0.9 s |
+| `rarkit a -m2` | 3,653,824 | 2.6 s |
+| `rarkit a -m3` | 3,425,834 | 4.5 s |
+| `rarkit a -m4` | 3,335,714 | 6.3 s |
+| `rarkit a -m5` | 3,333,580 | 7.4 s |
+| `gzip -9` | 4,445,782 | 1.1 s |
+| `xz -6` | 3,116,720 | 6.9 s |
+
+The match finder is the hotspot (75% to 95% of the time). These changes
+were measured on the same set:
+
+- Hash of 4 bytes for the chains, not 3: 2.5% smaller at `-m3`.
+- Binary trees and the price-based parse, not lazy matches with long
+  chains: `-m5` went from 3.61 MB in 42 s to 3.41 MB in 7.3 s.
+- Blocks split by cost, and prices from the last chunk, not blocks of
+  65,536 tokens: 2.3% smaller at `-m4`.
 
 The first RAR 5.0 decoder unpacks about 70 MB/s (a 90 KB ARM program,
 200 runs, process start time removed). A better measure needs larger

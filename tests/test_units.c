@@ -1,5 +1,6 @@
 /*
- * rarkit unit tests: vint, CRC32 and BLAKE2sp.
+ * rarkit unit tests: vint, CRC32, BLAKE2sp, Huffman code lengths and
+ * the RAR 5.0 encoder.
  *
  * The BLAKE2sp values come from tests/blake2sp_ref.py, which builds the
  * tree from the BLAKE2s tree parameters of Python's hashlib.
@@ -9,6 +10,9 @@
 #include "rarkit/checksum.h"
 
 #include "../src/bytes.h"
+#include "../src/codec.h"
+#include "../src/lzpack.h"
+#include "rarkit/rar5.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -110,11 +114,182 @@ static void test_blake2sp(void)
     }
 }
 
+/* A vint with extra width must decode to the same value. */
+static void test_vint_width(void)
+{
+    static const uint64_t values[] = { 0, 5, 0x7F, 0x80, 0x123456 };
+    size_t i, w;
+    for (i = 0; i < sizeof values / sizeof values[0]; i++) {
+        for (w = 1; w <= 6; w++) {
+            rk_out o = { 0 };
+            uint64_t back = 0;
+            size_t want = rk_vint_len(values[i]) > w ? rk_vint_len(values[i]) : w;
+            rk_put_vint_width(&o, values[i], w);
+            CHECK(o.len == want, "vint width length");
+            CHECK(rk_vint_decode(o.data, o.len, &back) == o.len, "vint width decode");
+            CHECK(back == values[i], "vint width value");
+            rk_out_free(&o);
+        }
+    }
+}
+
+/*
+ * Code lengths: Fibonacci counts make the longest unlimited code. The
+ * limited code must be at most 15 bits and complete (Kraft sum 1).
+ */
+static void test_huff_lengths(void)
+{
+    uint32_t freq[40];
+    uint8_t lens[40];
+    uint32_t a = 1, b = 1;
+    unsigned i;
+    uint64_t kraft = 0;
+
+    for (i = 0; i < 40; i++) {
+        freq[i] = a;
+        b += a;
+        a = b - a;
+    }
+    huff_lengths(freq, 40, 15, lens);
+    for (i = 0; i < 40; i++) {
+        CHECK(lens[i] >= 1 && lens[i] <= 15, "huffman length range");
+        kraft += (uint64_t)1 << (15 - lens[i]);
+    }
+    CHECK(kraft == (uint64_t)1 << 15, "huffman code is complete");
+
+    memset(freq, 0, sizeof freq);
+    freq[7] = 3;
+    huff_lengths(freq, 40, 15, lens);
+    CHECK(lens[7] == 1 && lens[0] == 1 && lens[6] == 0, "huffman one symbol");
+}
+
+/* Memory source and sink for the codec test. */
+typedef struct membuf {
+    uint8_t *data;
+    size_t   len, pos, cap;
+} membuf;
+
+static long mem_read(void *ctx, void *buf, size_t len)
+{
+    membuf *m = (membuf *)ctx;
+    if (len > m->len - m->pos)
+        len = m->len - m->pos;
+    memcpy(buf, m->data + m->pos, len);
+    m->pos += len;
+    return (long)len;
+}
+
+static int mem_write(void *ctx, const void *data, size_t len)
+{
+    membuf *m = (membuf *)ctx;
+    if (m->len + len > m->cap) {
+        size_t cap = (m->len + len) * 2;
+        uint8_t *p = (uint8_t *)realloc(m->data, cap);
+        if (!p)
+            return -1;
+        m->data = p;
+        m->cap = cap;
+    }
+    memcpy(m->data + m->len, data, len);
+    m->len += len;
+    return 0;
+}
+
+/*
+ * Pack data at each level and unpack it with the RAR 5.0 decoder.
+ *   data - the data.
+ *   n    - its size.
+ *   what - the name of the case, for failures.
+ */
+static void roundtrip_rar5(const uint8_t *data, size_t n, const char *what)
+{
+    int level;
+    for (level = 1; level <= 5; level++) {
+        membuf src = { 0 }, packed = { 0 }, out = { 0 };
+        rk_pack_args pa;
+        rk_unpack_args ua;
+        rk_entry e;
+        void *state = NULL;
+
+        src.data = (uint8_t *)data;
+        src.len = n;
+        memset(&pa, 0, sizeof pa);
+        pa.in = mem_read;
+        pa.in_ctx = &src;
+        pa.unpacked = n;
+        pa.out = mem_write;
+        pa.out_ctx = &packed;
+        pa.level = level;
+        pa.dict_log = rk_rar5_dict_log(n, RK_RAR5_MAX_DICT_LOG);
+        if (rk_rar5_pack(&pa) != RK_OK || pa.packed != packed.len) {
+            CHECK(0, what);
+            free(packed.data);
+            continue;
+        }
+
+        memset(&e, 0, sizeof e);
+        e.format = RK_FORMAT_RAR5;
+        e.method = (unsigned)level;
+        e.priv = ((uint64_t)level << 7) | ((uint64_t)pa.dict_log << 10);
+        e.unpacked_size = n;
+        e.packed_size = packed.len;
+        memset(&ua, 0, sizeof ua);
+        ua.entry = &e;
+        ua.in = mem_read;
+        ua.in_ctx = &packed;
+        ua.out = mem_write;
+        ua.out_ctx = &out;
+        ua.state = &state;
+        CHECK(rk_codec_rar5.unpack(&ua) == RK_OK, what);
+        CHECK(out.len == n && (n == 0 || memcmp(out.data, data, n) == 0), what);
+        rk_codec_rar5.free_state(state);
+        free(packed.data);
+        free(out.data);
+    }
+}
+
+/* Encoder cases: short data, long runs, repeats at many distances. */
+static void test_rar5_pack(void)
+{
+    size_t n = 600000, i;
+    uint8_t *d = (uint8_t *)malloc(n);
+    uint32_t x = 12345;
+
+    if (!d) {
+        CHECK(0, "memory");
+        return;
+    }
+    roundtrip_rar5((const uint8_t *)"a", 1, "pack 1 byte");
+    roundtrip_rar5((const uint8_t *)"abcabcabcabc", 12, "pack short repeat");
+
+    memset(d, 0, n);
+    roundtrip_rar5(d, n, "pack zeros");
+
+    /* Pieces of earlier data at near and far distances, and noise. */
+    for (i = 0; i < n; i++) {
+        x = x * 1103515245u + 12345u;
+        if (i > 70000 && (x >> 16) % 5 == 0) {
+            size_t back = 1 + (x >> 8) % (i < 300000 ? i - 1 : 300000);
+            size_t len = 2 + (x >> 4) % 40, k;
+            for (k = 0; k < len && i < n; k++, i++)
+                d[i] = d[i - back];
+            i--;
+        } else {
+            d[i] = (uint8_t)((x >> 24) % 7 + 'a');
+        }
+    }
+    roundtrip_rar5(d, n, "pack mixed");
+    free(d);
+}
+
 int main(void)
 {
     test_vint();
+    test_vint_width();
     test_crc32();
     test_blake2sp();
+    test_huff_lengths();
+    test_rar5_pack();
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);
         return 1;

@@ -6,8 +6,10 @@ run on old and new systems.
 
 ## What it does
 
-- Makes RAR 5.0 and RAR 4.x archives that unrar, 7-Zip and bsdtar can
-  open.
+- Makes compressed RAR 5.0 archives, with five levels from fastest to
+  smallest. 7-Zip and bsdtar open them.
+- Makes RAR 5.0 and RAR 4.x archives with stored files that unrar, 7-Zip
+  and bsdtar can open.
 - Lists, tests and extracts RAR 1.5 to 5.0 archives with stored files.
 - Extracts compressed files of each RAR compression version (1.5, 2.0,
   2.9 and 5.0), also from solid archives.
@@ -15,8 +17,8 @@ run on old and new systems.
 
 ## What it does not do yet
 
-- It does not compress files yet. See
-  [docs/clean-room.md](docs/clean-room.md).
+- It does not make solid archives, and it does not compress RAR 4.x
+  archives.
 - It does not read encrypted archives, multivolume archives or archives
   from RAR 1.3 and earlier.
 

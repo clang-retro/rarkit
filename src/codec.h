@@ -33,6 +33,18 @@ typedef struct rk_unpack_args {
     int             solid_archive; /* later entries can continue this one */
 } rk_unpack_args;
 
+/* Arguments of one pack call. */
+typedef struct rk_pack_args {
+    rk_source_fn in;           /* gives exactly unpacked bytes */
+    void        *in_ctx;
+    uint64_t     unpacked;     /* the number of bytes to pack */
+    rk_write_fn  out;          /* receives the packed bytes */
+    void        *out_ctx;
+    int          level;        /* 1 (fastest) to 5 (smallest) */
+    unsigned     dict_log;     /* dictionary size is 128 KB << dict_log */
+    uint64_t     packed;       /* out: the number of packed bytes */
+} rk_pack_args;
+
 typedef struct rk_codec {
     const char *name;
 
@@ -46,11 +58,10 @@ typedef struct rk_codec {
     void (*free_state)(void *state);
 
     /*
-     * Pack one data area. Returns the packed size in *packed.
+     * Pack one data area. Sets a->packed.
      * NULL if the codec can only unpack.
      */
-    rk_status (*pack)(rk_source_fn in, void *in_ctx, uint64_t unpacked,
-                      rk_write_fn out, void *out_ctx, uint64_t *packed);
+    rk_status (*pack)(rk_pack_args *a);
 } rk_codec;
 
 /*
@@ -65,5 +76,28 @@ extern const rk_codec rk_codec_rar5;
 extern const rk_codec rk_codec_rar3;
 extern const rk_codec rk_codec_rar2;
 extern const rk_codec rk_codec_rar15;
+
+/*
+ * Check that a source has no more bytes. Packers call it after they
+ * read the full size.
+ * Returns RK_OK, RK_E_IO, or RK_E_FORMAT if more bytes come.
+ */
+rk_status rk_source_at_end(rk_source_fn in, void *in_ctx);
+
+/*
+ * Pack with the RAR 5.0 algorithm, version 0 (pack_rar5.c).
+ * Returns RK_OK, RK_E_NOMEM, RK_E_IO, or RK_E_FORMAT if the source gives
+ * a different number of bytes than a->unpacked.
+ */
+rk_status rk_rar5_pack(rk_pack_args *a);
+
+/* Largest dictionary of the RAR 5.0 encoder: 128 KB << 5 = 4 MB. */
+#define RK_RAR5_MAX_DICT_LOG 5u
+
+/*
+ * Return the smallest dictionary size code (dictionary = 128 KB << code)
+ * that holds a file of the given size, but not more than max_log.
+ */
+unsigned rk_rar5_dict_log(uint64_t size, unsigned max_log);
 
 #endif

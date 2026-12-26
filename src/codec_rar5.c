@@ -603,5 +603,5 @@ done:
 }
 
 const rk_codec rk_codec_rar5 = {
-    "rar5", rar5_accepts, rar5_unpack, rar5_free, NULL
+    "rar5", rar5_accepts, rar5_unpack, rar5_free, rk_rar5_pack
 };

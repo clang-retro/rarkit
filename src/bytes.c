@@ -128,6 +128,19 @@ void rk_put_vint(rk_out *o, uint64_t v)
     rk_put_bytes(o, b, rk_vint_encode(b, v));
 }
 
+void rk_put_vint_width(rk_out *o, uint64_t v, size_t width)
+{
+    uint8_t b[RK_VINT_MAX];
+    size_t n = rk_vint_encode(b, v);
+    if (width > RK_VINT_MAX)
+        width = RK_VINT_MAX;
+    while (n < width) {
+        b[n - 1] |= 0x80;   /* the last byte continues */
+        b[n++] = 0;
+    }
+    rk_put_bytes(o, b, n);
+}
+
 void rk_store_le32(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)v;
