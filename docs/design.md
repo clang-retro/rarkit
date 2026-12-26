@@ -243,6 +243,47 @@ bytes and `-m4` without `-s` gives 69,905 bytes (23% smaller). For RAR
 Linux kernel headers (`/usr/include/linux`, 4.9 MB, 760 files), `-m4 -s`
 gives 1.12 MB and `-m4` gives 1.51 MB.
 
+### Volumes
+
+A multivolume archive is a set of files. Each volume has the signature,
+a main header with the volume flag, and an end header. The end header
+of each volume except the last says that more volumes follow. A file
+that does not fit continues in the next volume: each part has a file
+header with "continues in the next volume" or "continues from the
+volume before", the size of the data in that part, and the full
+unpacked size.
+
+| Part | Checksum in the header |
+|------|------------------------|
+| Not the last part | CRC32 (or BLAKE2sp) of the packed data in the part |
+| The last part, or a file that is not split | The checksum of the whole file |
+
+Reading: the library has no file names. The caller gives a function
+(`rk_reader_set_volumes`) that opens volume N. `rk_volume_name` makes
+the names. At the end of a volume, `rk_reader_next` opens the next one.
+When the data of a file ends in a part with "continues", the data
+reader checks the part checksum, opens the next volume, reads the next
+part header and goes on. The codecs see one stream. If a file was not
+unpacked, `rk_reader_next` skips its next parts.
+
+Writing: the caller gives a function that creates volume N, and the
+largest volume size (`rk_writer_set_volumes`). The writer keeps room
+for the end header (48 bytes). It starts a new volume before a header
+that may not fit, so a header is never split. When a volume is full in
+the middle of the data, the writer writes the part header again with
+the part size and checksum, writes the end header, creates the next
+volume and writes a new part header there. All headers have a fixed
+length (see "How the writer gets the checksums"), so the data size field
+of each file has room for the largest size.
+
+Encrypted data is one AES CBC stream over all parts. Each part holds
+whole 16-byte blocks: 7-Zip needs this, unrar does not. A RAR 5.0 part
+of an encrypted file (not the last part) has no CRC32, because unrar
+and 7-Zip check it in different ways (see format-sources.md). Its data
+size field gets 4 more bytes, so the header keeps its length. For the
+same reason, `-b` (BLAKE2sp) is not available with a password in
+volumes: the hash record is too large to leave out in this way.
+
 ### Encryption
 
 `src/crypto.c` has SHA-1, SHA-256, HMAC-SHA256, PBKDF2-HMAC-SHA256 and
@@ -299,13 +340,13 @@ fields have a fixed size. Thus the output must be seekable.
 
 | Test | What it checks |
 |------|----------------|
-| `units` | vint encoding (also with extra width), CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces, Huffman code lengths at the 15-bit limit, the RAR 5.0 and RAR 2.9 encoders at each level (1 byte, zeros, mixed repeats up to 1.2 MB back, x86 calls) with their decoders, and three solid files for each (a repeated file must pack to less than 32 bytes). Published test vectors for SHA-1, SHA-256, HMAC, PBKDF2 and AES, and the RAR 5.0 and RAR 4.x keys. |
-| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, text, empty directory), archives it as RAR 5.0 stored, compressed with `-m1`, `-m3`, solid `-m4` and `-m5` (with BLAKE2sp), and as RAR 4.x stored, `-m3` and solid `-m5`, and encrypted: RAR 5.0 `-p`, RAR 5.0 solid `-hp`, RAR 4.x `-p` and RAR 4.x stored `-hp`. It extracts each archive with rarkit and with each installed outside reader: bsdtar; 7z if it has the RAR codec; unrar for stored archives only. bsdtar does not read the solid RAR 4.x archive or the encrypted archives. Each result must be equal to the source. A wrong password must give exit code 11. A changed data byte must give exit code 3 (or 2 in compressed data, or 11 in encrypted data). |
+| `units` | vint encoding (also with extra width), CRC32 check value, BLAKE2sp against Python `hashlib` values, input given in one piece and in small pieces, Huffman code lengths at the 15-bit limit, volume names, the RAR 5.0 and RAR 2.9 encoders at each level (1 byte, zeros, mixed repeats up to 1.2 MB back, x86 calls) with their decoders, and three solid files for each (a repeated file must pack to less than 32 bytes). Published test vectors for SHA-1, SHA-256, HMAC, PBKDF2 and AES, and the RAR 5.0 and RAR 4.x keys. |
+| `roundtrip` | Makes a tree (empty file, UTF-8 name, 3 MB file, text, empty directory), archives it as RAR 5.0 stored, compressed with `-m1`, `-m3`, solid `-m4` and `-m5` (with BLAKE2sp), and as RAR 4.x stored, `-m3` and solid `-m5`, encrypted: RAR 5.0 `-p`, RAR 5.0 solid `-hp`, RAR 4.x `-p` and RAR 4.x stored `-hp`, and as volumes of 64 KB: RAR 5.0 `-m3`, RAR 5.0 solid `-hp`, RAR 4.x stored, RAR 4.x `-m3 -p`. It extracts each archive with rarkit and with each installed outside reader: bsdtar; 7z if it has the RAR codec; unrar for stored archives only. bsdtar does not read the solid RAR 4.x archive or the encrypted archives. Each result must be equal to the source. A wrong password must give exit code 11. Each volume set must have 3 or more volumes, and a missing last volume must give exit code 2. A changed data byte must give exit code 3 (or 2 in compressed data, or 11 in encrypted data). |
 | `unsafe-names` | Names with `..`, a leading `/` or empty parts are not extracted. |
 | `wild` (not in CI) | `tests/wild/run.sh build/rarkit` downloads 12 archives from 1990s file archives (SAC, CD-ROM collections at textfiles.com), checks their SHA-256 and runs `rarkit t`. The archives are not in the repository because their licenses do not let us copy them. |
-| `corpus` | `rarkit t` on 76 archives from the libarchive and rarfile test data, made by RAR. Each gives its expected exit code, also with the correct and a wrong password for the encrypted archives. Some archives are damaged on purpose. |
+| `corpus` | `rarkit t` on 86 archives from the libarchive and rarfile test data, made by RAR. Each gives its expected exit code, also with the correct and a wrong password for the encrypted archives. Some archives are damaged on purpose. |
 
-The RAR 5.0 reader was tested with 4,500 changed archives, and the RAR 4.x reader with 3,000, under
+The RAR 5.0 reader was tested with 4,500 changed archives, the RAR 4.x reader with 3,000, and the volume reader with 300 changed volume sets (both formats, stored and compressed), under
 AddressSanitizer and UndefinedBehaviorSanitizer, with and without
 correct header CRC32 values. There were no faults.
 
@@ -324,6 +365,8 @@ file cache.
 | `a -pPW`, AES-256, four tables | 1.46 s | 180 MB/s |
 | `t -pPW`, AES-256, four tables | 1.18 s | 220 MB/s |
 | `t -pPW`, RAR 4.x, AES-128, four tables | 1.17 s | 220 MB/s |
+| `a -m0 -v1m` (275 volumes) | 0.36 s | 740 MB/s |
+| `t`, 275 volumes, CRC32 of the parts and of the file | 0.24 s | 1.1 GB/s |
 
 AES is the hotspot of encrypted archives. Four round tables (16 KB)
 in place of one table and rotations doubled the speed. The key

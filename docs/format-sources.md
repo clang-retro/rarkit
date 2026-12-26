@@ -236,3 +236,28 @@ correct.
 | 7-Zip 25.01 extracts rarkit archives made with `-p` and `-hp` in both formats, and detects a wrong password | `tests/roundtrip.sh` | O: modes enc5, enc5h, enc4, enc4h |
 | A RAR 4.x archive has no check value, so a wrong password gives bad data. rarkit reports a checksum or data error in an encrypted RAR 4.x file as a password error | `src/reader.c` | Decision |
 | A wrong password on an empty RAR 4.x file gives no error, because there is no data to check | `tests/corpus/expect.txt` | O: `rar3-comment-psw.rar` with `-pwrong` |
+
+## Volumes
+
+The test sets are `tests/corpus/rarfile/rar3-vols.part1.rar` to
+`part3` and `rar5-vols.part1.rar` to `part3` (stored), and
+`tests/corpus/libarchive/test_read_format_rar_multivolume.part0001.rar`
+to `part0004` (RAR 2.9 compression with LZ and PPM blocks). "Sets" in a
+row means these archives. rarkit was also checked with the libarchive
+`rar5_multiarchive` and `rar5_multiarchive_solid` sets, which are not in
+the repository (see `tests/corpus/README.md`).
+
+| Fact | Code | Source |
+|------|------|--------|
+| RAR 5.0 header flags 0x0008 (data continues from the volume before) and 0x0010 (data continues in the next volume) | `src/rar5.c` | T, "General archive block format" |
+| RAR 5.0 main header flags 0x0001 (volume) and 0x0002 (volume number field); the volume number is 1 for the second volume | `src/rar5.c` | T, "Main archive header" |
+| RAR 5.0 end of archive flag 0x0001: more volumes follow | `src/rar5.c` | T, "End of archive header" |
+| The CRC32 and hash of a part that is not the last are of the packed data in the part. The last part has the checksums of the file | `src/reader.c`, `src/writer.c` | T, "File header", "File hash record" (RAR 5.0); O: the sets (RAR 4.x and RAR 5.0) |
+| RAR 4.x archive flags 0x0001 (volume), 0x0010 (names `name.partN.rar`), 0x0100 (first volume); file flags 0x01 and 0x02 (continued from and in the volume before and after) | `include/rarkit/rar4.h` | T4 |
+| RAR 4.x end block flags: 0x0001 more volumes follow, 0x0002 CRC32 of the volume before the end block (4 bytes), 0x0008 volume number (2 bytes, 0 first), 0x0004 7 reserved bytes | `src/rar4.c` | O: all end blocks of the RAR 4.x sets (flags 0x400F and 0x400E, 20 bytes). rarkit writes 0x0001 and 0x0008 only; 7-Zip and unrar accept this |
+| Volumes after the end header can have zero bytes up to a fixed size | `src/rar5.c` | O: `rar5-vols.part1.rar` (15 zero bytes) |
+| Volume names: `name.part1.rar`, `name.part2.rar`; a number keeps its width and grows when it must (`part9` to `part10`). Old names: `name.rar`, `name.r00` to `name.r99`, then `name.s00` | `src/reader.c` (`rk_volume_name`) | O: the set names; 7-Zip 25.01 and unrar 7.12 open sets of 335 volumes with these names |
+| Encrypted data is one AES CBC stream over all parts | `src/reader.c`, `src/writer.c` | O: unrar 7.12 extracts stored encrypted volumes (RAR 4.x and RAR 5.0) that rarkit writes in this way; 7-Zip 25.01 extracts stored and compressed ones |
+| 7-Zip 25.01 gives "CRC Failed" for an encrypted RAR 5.0 part whose size is not a multiple of 16. unrar 7.12 accepts it | `src/writer.c` | O: `tests/roundtrip.sh` (mode vol5enc) before the fix |
+| For a RAR 5.0 part of an encrypted file with tweaked checksums, unrar 7.12 checks a tweaked CRC32 (and BLAKE2sp) of the part, and 7-Zip 25.01 checks the CRC32 (and BLAKE2sp) without the tweak. Both accept a part without a CRC32 | `src/rar5.c` | O: stored volumes with each choice, tested with both readers |
+| RAR 4.x encrypted parts have the CRC32 of the encrypted data, without a tweak | `src/writer.c` | O: unrar 7.12 and 7-Zip 25.01 accept it |

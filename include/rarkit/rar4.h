@@ -56,6 +56,14 @@ enum {
     RK4_MHD_FIRSTVOL  = 0x0100
 };
 
+/* End of archive block flags (seen in archives; not in the technote). */
+enum {
+    RK4_EARC_NEXT_VOLUME = 0x0001,  /* more volumes follow */
+    RK4_EARC_DATACRC     = 0x0002,  /* CRC32 of the volume before this block */
+    RK4_EARC_REVSPACE    = 0x0004,  /* 7 reserved bytes at the end */
+    RK4_EARC_VOLNUMBER   = 0x0008   /* 16-bit volume number, 0 first */
+};
+
 /* File header flags. */
 enum {
     RK4_LHD_SPLIT_BEFORE = 0x0001,

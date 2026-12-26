@@ -282,7 +282,8 @@ static rk_status parse_file_header(block *b, rk_entry *e)
     e->format = RK_FORMAT_RAR5;
     e->packed_size = b->data_size;
     e->data_offset = b->data_pos;
-    e->split = (b->flags & (RK_HFL_SPLITPREV | RK_HFL_SPLITNEXT)) != 0;
+    e->split = ((b->flags & RK_HFL_SPLITPREV) ? RK_SPLIT_BEFORE : 0) |
+               ((b->flags & RK_HFL_SPLITNEXT) ? RK_SPLIT_AFTER : 0);
 
     file_flags = rk_get_vint(c);
     e->unpacked_size = rk_get_vint(c);
@@ -346,6 +347,7 @@ static rk_status rar5_read_main(rk_reader *r)
             r->archive_flags = rk_get_vint(&b.body);
             r->solid = (r->archive_flags & RK_MHFL_SOLID) != 0;
             r->volume = (r->archive_flags & RK_MHFL_VOLUME) != 0;
+            r->new_naming = 1;
             if (b.body.err)
                 st = RK_E_FORMAT;
         }
@@ -363,8 +365,11 @@ static rk_status rar5_read_entry(rk_reader *r, rk_entry *e)
         block b;
         rk_status st = read_block(r, &b);
         if (st == RK_OK) {
-            if (b.type == RK_HEAD_END)
+            if (b.type == RK_HEAD_END) {
+                /* End of archive flag 1: more volumes follow. */
+                r->next_volume = (rk_get_vint(&b.body) & RK_ENDFL_NEXTVOL) != 0;
                 st = RK_EOF;
+            }
             else if (b.type == RK_HEAD_FILE)
                 st = parse_file_header(&b, e);
             else {
@@ -386,6 +391,7 @@ static rk_status rar5_read_entry(rk_reader *r, rk_entry *e)
  * CBC, padded with zeros to 16 bytes.
  *   w         - the writer; its stream is at the block position.
  *   type      - RK_HEAD_*.
+ *   hflags    - more header flags (RK_HFL_SPLIT*), or 0.
  *   data_width - 0 for no data area. Otherwise the smallest number of
  *                bytes for the data size field.
  *   data_size  - the data area size.
@@ -393,15 +399,15 @@ static rk_status rar5_read_entry(rk_reader *r, rk_entry *e)
  *   extra     - the extra area, or NULL.
  * Returns RK_OK, RK_E_IO, RK_E_NOMEM or RK_E_ARG (header too large).
  */
-static rk_status write_block(rk_writer *w, uint64_t type, size_t data_width,
-                             uint64_t data_size, const rk_out *body,
-                             const rk_out *extra)
+static rk_status write_block(rk_writer *w, uint64_t type, uint64_t hflags,
+                             size_t data_width, uint64_t data_size,
+                             const rk_out *body, const rk_out *extra)
 {
     rk_out h = { 0 };
     rk_out full = { 0 };
     rk_status st = RK_OK;
     size_t extra_len = extra ? extra->len : 0;
-    uint64_t flags = 0;
+    uint64_t flags = hflags;
 
     if (extra_len)
         flags |= RK_HFL_EXTRA;
@@ -453,13 +459,13 @@ static rk_status write_block(rk_writer *w, uint64_t type, size_t data_width,
     return st;
 }
 
-/* Write a block that has only one vint field (main and end headers). */
+/* Write a block that has only one vint field (the end header). */
 static rk_status write_simple(rk_writer *w, uint64_t type, uint64_t value)
 {
     rk_out body = { 0 };
     rk_status st;
     rk_put_vint(&body, value);
-    st = write_block(w, type, 0, 0, &body, NULL);
+    st = write_block(w, type, 0, 0, 0, &body, NULL);
     rk_out_free(&body);
     return st;
 }
@@ -490,12 +496,21 @@ static rk_status rar5_write_main(rk_writer *w)
     if (st == RK_OK && w->head_cbc) {
         rk_out body = { 0 };
         put_crypt(&body, &w->crypt, NULL);
-        st = write_block(w, RK_HEAD_CRYPT, 0, 0, &body, NULL);
+        st = write_block(w, RK_HEAD_CRYPT, 0, 0, 0, &body, NULL);
         rk_out_free(&body);
     }
-    if (st == RK_OK)
-        st = write_simple(w, RK_HEAD_MAIN,      /* archive flags */
-                          w->solid ? RK_MHFL_SOLID : 0);
+    if (st == RK_OK) {
+        /* Archive flags, and the volume number after the first volume. */
+        rk_out body = { 0 };
+        uint64_t flags = (w->solid ? RK_MHFL_SOLID : 0) |
+                         (w->vols ? RK_MHFL_VOLUME : 0) |
+                         (w->vol_index ? RK_MHFL_VOLNUM : 0);
+        rk_put_vint(&body, flags);
+        if (w->vol_index)
+            rk_put_vint(&body, w->vol_index);
+        st = write_block(w, RK_HEAD_MAIN, 0, 0, 0, &body, NULL);
+        rk_out_free(&body);
+    }
     return st;
 }
 
@@ -505,13 +520,23 @@ static rk_status rar5_write_entry(rk_writer *w, const rk_entry *e)
     rk_out body = { 0 }, extra = { 0 };
     size_t name_len = strlen(e->name);
     uint64_t file_flags = 0;
+    size_t width = 1;   /* data size field: the shortest form */
     rk_status st;
+
+    /*
+     * A part (not the last) of an encrypted file with tweaked checksums
+     * gets no CRC32. unrar checks a tweaked part CRC32, and 7-Zip a part
+     * CRC32 without the tweak, so no value is correct for both. The
+     * data size field gets the 4 bytes, so that the header keeps its
+     * length when the writer writes it again.
+     */
+    int no_crc = e->encrypted && e->crypt.tweak && (e->split & RK_SPLIT_AFTER);
 
     if (e->is_dir)
         file_flags |= RK_FFL_DIR;
     if (e->has_mtime)
         file_flags |= RK_FFL_UTIME;
-    if (e->has_crc)
+    if (e->has_crc && !no_crc)
         file_flags |= RK_FFL_CRC32;
 
     rk_put_vint(&body, file_flags);
@@ -519,7 +544,7 @@ static rk_status rar5_write_entry(rk_writer *w, const rk_entry *e)
     rk_put_vint(&body, e->attributes);
     if (e->has_mtime)
         rk_put_u32(&body, (uint32_t)e->mtime);
-    if (e->has_crc)
+    if (e->has_crc && !no_crc)
         rk_put_u32(&body, e->data_crc);
     rk_put_vint(&body, e->method ? e->priv : 0);  /* compression info */
     rk_put_vint(&body, e->host_os == RK_HOST_UNIX ? RK5_HOST_UNIX
@@ -552,9 +577,20 @@ static rk_status rar5_write_entry(rk_writer *w, const rk_entry *e)
      * less than 2 times the file size plus 64 KB (pack_rar5.c: at most
      * 15 bits for each byte, plus block headers and tables).
      */
+    /*
+     * In a multivolume archive, the data size of each part is known only
+     * at the end of the part, so all files get room for the largest size.
+     */
+    if (e->method)
+        width = rk_vint_len(e->unpacked_size * 2 + 0x10000);
+    else if (w->vols)
+        width = rk_vint_len(e->unpacked_size + 16);  /* AES padding */
+    if (no_crc && e->has_crc)
+        width += 4;
     st = write_block(w, RK_HEAD_FILE,
-                     e->method ? rk_vint_len(e->unpacked_size * 2 + 0x10000) : 1,
-                     e->packed_size, &body, &extra);
+                     ((e->split & RK_SPLIT_BEFORE) ? RK_HFL_SPLITPREV : 0) |
+                     ((e->split & RK_SPLIT_AFTER) ? RK_HFL_SPLITNEXT : 0),
+                     width, e->packed_size, &body, &extra);
     rk_out_free(&body);
     rk_out_free(&extra);
     return st;
@@ -563,7 +599,9 @@ static rk_status rar5_write_entry(rk_writer *w, const rk_entry *e)
 /* Write the end of archive header. */
 static rk_status rar5_write_end(rk_writer *w)
 {
-    return write_simple(w, RK_HEAD_END, 0);  /* end of archive flags */
+    /* End of archive flags: more volumes follow. */
+    return write_simple(w, RK_HEAD_END,
+                        w->vols && !w->vol_last ? RK_ENDFL_NEXTVOL : 0);
 }
 
 const rk_format_ops rk_rar5_ops = {

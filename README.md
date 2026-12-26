@@ -18,11 +18,12 @@ run on old and new systems.
 - Checks each file with CRC32 or BLAKE2sp.
 - Encrypts and decrypts archives with a password (AES), also with
   encrypted file names. 7-Zip opens them.
+- Makes and reads multivolume archives (an archive in parts of a fixed
+  size). 7-Zip and unrar open them.
 
 ## What it does not do yet
 
-- It does not read multivolume archives or archives from RAR 1.3 and
-  earlier.
+- It does not read archives from RAR 1.3 and earlier.
 
 ## Quick start
 
