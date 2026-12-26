@@ -140,4 +140,13 @@ void rk_rar2_pack_free(void *state);
 /* Largest dictionary of the RAR 2.0 encoder: 64 KB << 4 = 1 MB. */
 #define RK_RAR2_MAX_DICT_LOG 4u
 
+/*
+ * Pack with the RAR 1.5 algorithm, unpack version 15 (pack_rar15.c).
+ * The dictionary is always 64 KB. Returns as rk_rar5_pack.
+ */
+rk_status rk_rar15_pack(rk_pack_args *a);
+
+/* Free a RAR 1.5 encoder state that rk_rar15_pack kept. */
+void rk_rar15_pack_free(void *state);
+
 #endif

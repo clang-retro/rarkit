@@ -10,6 +10,8 @@ run on old and new systems.
   fastest to smallest, and solid archives for many similar files. In RAR
   5.0 archives, programs get the x86 filter, which makes them smaller.
   7-Zip and bsdtar open them.
+- Makes compressed archives for old RAR versions: the RAR 2.0 and RAR 1.5
+  compression, for RAR 2.x and RAR 1.5 readers. 7-Zip opens them.
 - Makes RAR 5.0 and RAR 4.x archives with stored files that unrar, 7-Zip
   and bsdtar can open.
 - Lists, tests and extracts RAR 1.5 to 5.0 archives with stored files.

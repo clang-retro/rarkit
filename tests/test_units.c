@@ -239,6 +239,13 @@ static unsigned rar2_dict(uint64_t size)
     return rk_rar3_dict_log(size, RK_RAR2_MAX_DICT_LOG);
 }
 
+/* Return the RAR 1.5 dictionary size code: always 64 KB. */
+static unsigned rar15_dict(uint64_t size)
+{
+    (void)size;
+    return 0;
+}
+
 /* Fill the RAR 4.x entry fields that the decoders read. */
 static void rar4_entry(rk_entry *e, int level, int solid, unsigned version)
 {
@@ -253,6 +260,13 @@ static void rar3_entry(rk_entry *e, int level, int solid, unsigned dict_log)
 {
     (void)dict_log;   /* the decoder always has a 4 MB window */
     rar4_entry(e, level, solid, 29);
+}
+
+/* Fill the entry fields that the RAR 1.5 decoder reads. */
+static void rar15_entry(rk_entry *e, int level, int solid, unsigned dict_log)
+{
+    (void)dict_log;
+    rar4_entry(e, level, solid, 15);
 }
 
 /* Fill the entry fields that the RAR 2.0 decoder reads. */
@@ -274,7 +288,13 @@ static const pack_fmt fmt_rar2 = {
     "rar20", rk_rar2_pack, rk_rar2_pack_free, &rk_codec_rar2,
     RK_RAR2_MAX_DICT_LOG, rar2_dict, rar2_entry
 };
-static const pack_fmt *const pack_fmts[] = { &fmt_rar5, &fmt_rar3, &fmt_rar2 };
+static const pack_fmt fmt_rar15 = {
+    "rar15", rk_rar15_pack, rk_rar15_pack_free, &rk_codec_rar15,
+    0, rar15_dict, rar15_entry
+};
+static const pack_fmt *const pack_fmts[] = {
+    &fmt_rar5, &fmt_rar3, &fmt_rar2, &fmt_rar15
+};
 #define NUM_PACK_FMTS (sizeof pack_fmts / sizeof pack_fmts[0])
 
 /* Report a failure with the format name. */

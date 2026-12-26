@@ -60,7 +60,8 @@ rk_status rk_writer_set_solid(rk_writer *w, int solid)
 rk_status rk_writer_set_version(rk_writer *w, unsigned version)
 {
     if (w->format != RK_FORMAT_RAR4 || w->count > 0 ||
-        (version != RK4_UNP_VER_LZ29 && version != RK4_UNP_VER_LZ20))
+        (version != RK4_UNP_VER_LZ29 && version != RK4_UNP_VER_LZ20 &&
+         version != RK4_UNP_VER_LZ15))
         return RK_E_ARG;
     if (w->password && version != RK4_UNP_VER_LZ29)
         return RK_E_UNSUPPORTED;
@@ -211,6 +212,8 @@ static const rk_codec *pack_codec(const rk_writer *w)
 {
     if (w->format == RK_FORMAT_RAR5)
         return &rk_codec_rar5;
+    if (w->version == RK4_UNP_VER_LZ15)
+        return &rk_codec_rar15;
     return w->version == RK4_UNP_VER_LZ20 ? &rk_codec_rar2 : &rk_codec_rar3;
 }
 
@@ -531,7 +534,9 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
                            : rk_rar5_dict_log(e->unpacked_size,
                                               RK_RAR5_MAX_DICT_LOG);
         else {
-            unsigned max = w->version == RK4_UNP_VER_LZ20
+            /* RAR 1.5 has a 64 KB dictionary: code 0. */
+            unsigned max = w->version == RK4_UNP_VER_LZ15 ? 0
+                         : w->version == RK4_UNP_VER_LZ20
                          ? RK_RAR2_MAX_DICT_LOG : RK_RAR3_MAX_DICT_LOG;
             log = w->solid ? max : rk_rar3_dict_log(e->unpacked_size, max);
         }

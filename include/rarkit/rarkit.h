@@ -255,7 +255,7 @@ typedef struct rk_writer {
     int                          level;   /* 0: store; 1 to 5: compress */
     int                          solid;   /* one dictionary for all files */
     unsigned                     version; /* RAR 4.x: unpack version of
-                                             compressed files (20 or 29) */
+                                             compressed files (15, 20, 29) */
 
     /* Internal. */
     long long                    start;   /* position of the signature */
@@ -310,6 +310,7 @@ rk_status rk_writer_set_solid(rk_writer *w, int solid);
  *   w       - the writer.
  *   version - 29: the RAR 2.9 algorithm, for RAR 3.x and later (the
  *             default). 20: the RAR 2.0 algorithm, for RAR 2.x and later.
+ *             15: the RAR 1.5 algorithm, for RAR 1.5 and later.
  * Returns RK_OK, RK_E_ARG if the format is not RAR 4.x, the version is
  * not known or entries were added, or RK_E_UNSUPPORTED if the archive
  * has a password (rarkit encrypts only with the RAR 2.9 cipher).

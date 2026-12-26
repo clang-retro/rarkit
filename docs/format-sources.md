@@ -98,13 +98,24 @@ RAR 1.5 archives in `tests/wild/archives.txt` and
 
 | Fact | Code |
 |------|------|
-| Fixed prefix codes L1, L2 and HF0 to HF4: shortest length, the first 16-bit value of each longer length, and the first symbol of each length | `src/codec_rar15.c`, `decode_num` |
-| Adaptive lists: bytes (`chset`), short distances (`chset_a`), long distances (`chset_b`) and flags bytes (`chset_c`); each entry has a use counter in its low byte; 7 groups of 32 entries | `init_huff`, `corr_huff` |
-| A flags byte gives 1 or 2 bits for each item: literal, long match or short match; the order of literal and long match depends on two counters | `step`, `get_flags_buf` |
-| Short match codes: two code sets, chosen by an average of short lengths; code 9 repeats the last match, 10-13 use the last 4 distances, 14 is a long length with a 15-bit distance; code 10 with length 0x101 switches the code of one entry | `short_lz` |
-| Long match: the length code and the distance code are chosen by averages; distance = (list entry high byte, 8 more bits) >> 1; length + 3, + 1 for distance >= max_dist3, + 8 for distance <= 256 | `long_lz` |
+| Fixed prefix codes L1, L2 and HF0 to HF4: shortest length, the first 16-bit value of each longer length, and the first symbol of each length | `src/rar15_model.c`, `r15_decode` |
+| Adaptive lists: bytes (`chset`), short distances (`chset_a`), long distances (`chset_b`) and flags bytes (`chset_c`); each entry has a use counter in its low byte; 7 groups of 32 entries | `r15_init`, `corr_huff` |
+| A flags byte gives 1 or 2 bits for each item: literal, long match or short match; the order of literal and long match depends on two counters | `src/codec_rar15.c`, `step`, `get_flags_buf` |
+| Short match codes: two code sets, chosen by an average of short lengths; code 9 repeats the last match, 10-13 use the last 4 distances, 14 is a long length with a 15-bit distance; code 10 with length 0x101 switches the code of one entry | `short_lz`, `r15_short_code_of` |
+| Long match: the length code and the distance code are chosen by averages; distance = (list entry high byte, 8 more bits) >> 1; length + 3, + 1 for distance >= max_dist3, + 8 for distance <= 256 | `long_lz`, `r15_long_finish` |
 | Run mode after 16 literals: a literal symbol 0 (next 16 bits > 0xFFF) is 256; place -1 means "end run mode" or a match of length 3 or 4 | `byte_decode` |
-| Start values: average place 0x3500, max_dist3 0x2001, counters 0x80 | `state_for_entry` |
+| Start values: average place 0x3500, max_dist3 0x2001, counters 0x80 | `r15_init` |
+
+The encoder (`src/pack_rar15.c`) uses the same model (`src/rar15_model.c`)
+in reverse, and these facts:
+
+| Fact | Code | Source |
+|------|------|--------|
+| While buf60 is 0, the bits of code 1 (or 3) are a prefix of the bits of code 14, so the decoder never finds code 14. The encoder first switches buf60 with code 10 and length 0x101 | `short_entry_ok`, `put_item` | A, from the code tables above |
+| The fixed codes L1 and L2 have symbols 0 to 255; HF0 to HF4 have symbols 0 to 256 | `make_codes` | A, from the code tables above |
+| The dictionary is 64 KB: dictionary bits 0 in the file header | `rk_writer_add` | A; checked with 7-Zip 25.01 on rarkit archives |
+| rarkit compression is within 1% of the RAR 1.5 archives in `tests/wild/archives.txt` (CONO005C, CONP005C, CONR005C), for the same files | none | O: `rarkit a -15` on the files from those archives |
+| 7-Zip 25.01 extracts rarkit RAR 1.5 archives: levels 1 to 5, solid, files to 1.5 MB with distances to 64 KB | none | O: `tests/roundtrip.sh` (rar15, rar15solid) and synthetic files |
 
 ## RAR 2.0 compression (source A)
 
@@ -119,6 +130,18 @@ archives and audio blocks included).
 | 48 distance slots up to 1 MB; length + 1 for distance >= 0x2000 and + 1 more for >= 0x40000; with an old distance, also + 1 for >= 0x101 | `ddecode2`, `step` |
 | Each match goes into a ring of 4 old distances | `match` |
 | Audio: prediction from the last sample, 4 last deltas and the delta of the other channel, with 5 weights from -16 to 16 that change every 32 samples by the smallest of 11 error sums | `decode_audio` |
+
+The encoder (`src/pack_rar2.c`) uses the facts above in reverse, and
+these facts:
+
+| Fact | Code | Source |
+|------|------|--------|
+| A block does not start at a byte. Each block after the first starts with symbol 269 in the old tables; the stream has no end code | `r2_write_block` | A; checked with 7-Zip 25.01 on rarkit archives |
+| A solid file can start with symbol 269 in the tables of the file before it. The encoder gives symbol 269 a code in each block of a solid archive | `r2_write_block` | A; checked with 7-Zip 25.01 on rarkit solid archives |
+| A repeat with symbol 256 or 257-260 also goes into the ring of old distances, so the ring can hold one distance two times | `lzformat.push_history` | A, from `match` above |
+| Distance slots are the same as RAR 2.9 up to 1 MB; the short symbols and length slots also | `lz_rar_dist_slot` | A, from the tables above |
+| The largest dictionary is 1 MB: dictionary bits 4 in the file header | `rk_writer_add` | A; checked with 7-Zip 25.01 |
+| bsdtar 3.7.2 does not read the RAR 2.0 or RAR 1.5 algorithm ("Invalid or incomplete multibyte or wide character" from the Huffman decoder), also in WinRAR archives | none | O: bsdtar on `tests/wild` RAR 2.0 archives and on rarkit archives |
 
 ## RAR 2.9 compression (source A)
 
@@ -158,6 +181,7 @@ these facts:
 | bsdtar 3.7.2 does not read solid RAR 4.x archives ("RAR solid archive support unavailable") | none | O: bsdtar on rarkit archives |
 | In a solid archive, a directory without flag 0x0010 starts a new solid group for 7-Zip, and the next file fails with "Data Error" | `rk_writer_add` | O: 7-Zip 25.01 on rarkit archives |
 | UNP_VER 29, METHOD 0x31 to 0x35, dictionary bits 5-7 = log2(dictionary / 64 KB) | `rar4_write_entry` | T4, and O: corpus archives |
+| UNP_VER 20 and 15 select the RAR 2.0 and RAR 1.5 algorithms | `rar4_write_entry` | A, and O: `tests/wild` archives |
 
 ## PPMd variant H (source A)
 

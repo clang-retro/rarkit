@@ -4,7 +4,7 @@
 
 | Command | Action |
 |---------|--------|
-| `rarkit a [-4] [-b] [-mN] [-s] [-pPW\|-hpPW] [-vSIZE] archive.rar path...` | Make a new archive. Directories are added with their contents. |
+| `rarkit a [-4\|-2\|-15] [-b] [-mN] [-s] [-pPW\|-hpPW] [-vSIZE] archive.rar path...` | Make a new archive. Directories are added with their contents. |
 | `rarkit l [-pPW] archive.rar` | List the files. Times are UTC. |
 | `rarkit t [-pPW] archive.rar` | Read each file and compare its checksum. |
 | `rarkit x [-y] [-pPW] archive.rar [dir]` | Extract the files into `dir` (default: the current directory). |
@@ -27,7 +27,13 @@ Options:
 - `-mN`: compression level, 0 to 5. `-m0` stores the files. `-m1` is the
   fastest and `-m5` gives the smallest archive. Without `-m`, rarkit
   uses `-m3`. RAR 4.x archives use the RAR 2.9 algorithm, which RAR 3.0
-  and later can read. Use `-4 -m0` for RAR 2.x and older readers.
+  and later can read. For older readers, use `-2` or `-15`.
+- `-2`: like `-4`, but compress with the RAR 2.0 algorithm (1 MB
+  dictionary), which RAR 2.x and later can read. Cannot be used with a
+  password.
+- `-15`: like `-4`, but compress with the RAR 1.5 algorithm (64 KB
+  dictionary), which RAR 1.5 and later can read. Cannot be used with a
+  password. bsdtar cannot read the `-2` and `-15` algorithms; 7-Zip can.
 - `-s`: make a solid archive. All files share one dictionary, so many
   similar files (for example source code) give a much smaller archive.
   To extract one file, a reader must decompress the files before it.

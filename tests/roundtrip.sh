@@ -5,13 +5,15 @@
 #
 # Makes a test tree, archives it with rarkit (RAR 5.0 stored, RAR 5.0
 # compressed at levels 1, 3 and 5, solid, RAR 5.0 with BLAKE2sp, and RAR
-# 4.x stored, compressed and solid, encrypted in both formats, and as
+# 4.x stored, compressed and solid with the RAR 2.9, 2.0 and 1.5
+# algorithms, encrypted in both formats, and as
 # volumes of 64 KB in both formats), then extracts it with rarkit and
 # with each outside reader that is installed (bsdtar, 7z, unrar). Each
 # extracted tree must be equal to the source tree.
 #
-# bsdtar cannot read solid RAR 4.x archives or encrypted archives, and
-# its command line cannot read volumes, so it does not read those modes. libarchive 3.7.2 also gives CRC errors for RAR 4.x files larger
+# bsdtar cannot read solid RAR 4.x archives, encrypted archives, or the
+# RAR 2.0 and 1.5 algorithms (also from WinRAR), and its command line
+# cannot read volumes, so it does not read those modes. libarchive 3.7.2 also gives CRC errors for RAR 4.x files larger
 # than the dictionary (4 MB), also for archives from WinRAR, so the test
 # files are smaller.
 #
@@ -78,7 +80,7 @@ fi
 PW="P$(printf '\303\244')ssw0rd"
 
 for mode in store m1 m3 solid blake2 rar4 rar4m3 rar4solid \
-            enc5 enc5h enc4 enc4h vol5 vol5enc vol4 vol4enc; do
+            rar20 rar20solid rar15 rar15solid enc5 enc5h enc4 enc4h vol5 vol5enc vol4 vol4enc; do
     case $mode in
         store)  flag="-m0" ;;
         m1)     flag="-m1" ;;
@@ -88,6 +90,10 @@ for mode in store m1 m3 solid blake2 rar4 rar4m3 rar4solid \
         rar4)   flag="-4 -m0" ;;
         rar4m3) flag="-4 -m3" ;;
         rar4solid) flag="-4 -s -m5" ;;
+        rar20)  flag="-2 -m3" ;;
+        rar20solid) flag="-2 -s -m5" ;;
+        rar15)  flag="-15 -m3" ;;
+        rar15solid) flag="-15 -s -m5" ;;
         enc5)   flag="-m3 -p$PW" ;;
         enc5h)  flag="-s -m3 -hp$PW" ;;
         enc4)   flag="-4 -m3 -p$PW" ;;
@@ -128,7 +134,7 @@ for mode in store m1 m3 solid blake2 rar4 rar4m3 rar4solid \
     fi
 
     # Outside readers, if present.
-    case $mode in vol*) bsd=0 ;; *) bsd=1 ;; esac
+    case $mode in vol*|rar20*|rar15*) bsd=0 ;; *) bsd=1 ;; esac
     if command -v bsdtar >/dev/null 2>&1 && [ $mode != rar4solid ] &&
        [ -z "$pw" ] && [ $bsd -eq 1 ]; then
         rm -rf "bsdtar-$mode"; mkdir "bsdtar-$mode"

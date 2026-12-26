@@ -23,7 +23,9 @@ add_library(rarkit
   src/crypto.c
   src/lzpack.c
   src/lzenc.c
+  src/pack_rar15.c
   src/pack_rar2.c
+  src/rar15_model.c
   src/pack_rar3.c
   src/pack_rar5.c
   src/x86filter.c
