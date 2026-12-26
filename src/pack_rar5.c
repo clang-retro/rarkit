@@ -312,7 +312,8 @@ static const lzformat rar5_format = {
     4, { T_MAIN, T_DIST, T_LOW, T_REP, T_REP + RC },
     MAX_LEN, SYM_REPEAT_LAST, SYM_REP0,
     r5_default_lens, r5_min_len, r5_dist_class, r5_class_prices,
-    r5_dist_price, NULL, r5_count, r5_write_block, r5_before_token
+    r5_dist_price, NULL, r5_count, r5_write_block, r5_before_token,
+    NULL, 0
 };
 
 /* ---------------------------------------------------------------- pack */

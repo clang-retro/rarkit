@@ -227,14 +227,39 @@ static void rar5_entry(rk_entry *e, int level, int solid, unsigned dict_log)
               ((uint64_t)dict_log << 10);
 }
 
+/* Return the RAR 2.9 dictionary size code for a file. */
+static unsigned rar3_dict(uint64_t size)
+{
+    return rk_rar3_dict_log(size, RK_RAR3_MAX_DICT_LOG);
+}
+
+/* Return the RAR 2.0 dictionary size code for a file. */
+static unsigned rar2_dict(uint64_t size)
+{
+    return rk_rar3_dict_log(size, RK_RAR2_MAX_DICT_LOG);
+}
+
+/* Fill the RAR 4.x entry fields that the decoders read. */
+static void rar4_entry(rk_entry *e, int level, int solid, unsigned version)
+{
+    e->format = RK_FORMAT_RAR4;
+    e->method = (unsigned)level;
+    e->version = version;
+    e->solid = solid;
+}
+
 /* Fill the entry fields that the RAR 2.9 decoder reads. */
 static void rar3_entry(rk_entry *e, int level, int solid, unsigned dict_log)
 {
     (void)dict_log;   /* the decoder always has a 4 MB window */
-    e->format = RK_FORMAT_RAR4;
-    e->method = (unsigned)level;
-    e->version = 29;
-    e->solid = solid;
+    rar4_entry(e, level, solid, 29);
+}
+
+/* Fill the entry fields that the RAR 2.0 decoder reads. */
+static void rar2_entry(rk_entry *e, int level, int solid, unsigned dict_log)
+{
+    (void)dict_log;   /* the decoder always has a 4 MB window */
+    rar4_entry(e, level, solid, 20);
 }
 
 static const pack_fmt fmt_rar5 = {
@@ -243,9 +268,14 @@ static const pack_fmt fmt_rar5 = {
 };
 static const pack_fmt fmt_rar3 = {
     "rar29", rk_rar3_pack, rk_rar3_pack_free, &rk_codec_rar3,
-    RK_RAR3_MAX_DICT_LOG, rk_rar3_dict_log, rar3_entry
+    RK_RAR3_MAX_DICT_LOG, rar3_dict, rar3_entry
 };
-static const pack_fmt *const pack_fmts[2] = { &fmt_rar5, &fmt_rar3 };
+static const pack_fmt fmt_rar2 = {
+    "rar20", rk_rar2_pack, rk_rar2_pack_free, &rk_codec_rar2,
+    RK_RAR2_MAX_DICT_LOG, rar2_dict, rar2_entry
+};
+static const pack_fmt *const pack_fmts[] = { &fmt_rar5, &fmt_rar3, &fmt_rar2 };
+#define NUM_PACK_FMTS (sizeof pack_fmts / sizeof pack_fmts[0])
 
 /* Report a failure with the format name. */
 static void check_fmt(int ok, const pack_fmt *f, const char *what)
@@ -321,7 +351,7 @@ static void roundtrip(const uint8_t *data, size_t n, const char *what)
 {
     unsigned k;
     int level;
-    for (k = 0; k < 2; k++) {
+    for (k = 0; k < NUM_PACK_FMTS; k++) {
         const pack_fmt *f = pack_fmts[k];
         for (level = 1; level <= 5; level++) {
             void *ustate = NULL;
@@ -347,7 +377,7 @@ static void test_solid(void)
     unsigned k;
     int i;
 
-    for (k = 0; k < 2; k++) {
+    for (k = 0; k < NUM_PACK_FMTS; k++) {
         const pack_fmt *f = pack_fmts[k];
         void *pstate = NULL, *ustate = NULL;
         for (i = 0; i < 3; i++) {

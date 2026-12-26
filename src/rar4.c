@@ -666,7 +666,8 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     rk_store_le32(h + 16, e->data_crc);
     rk_store_le32(h + 20, unix_to_dos(e->has_mtime ? e->mtime : 0));
     /* RAR 2.9 is also the version of the AES encryption. */
-    h[24] = e->method || e->encrypted ? RK4_UNP_VER_LZ29 : RK4_UNP_VER_WRITE;
+    h[24] = (uint8_t)(e->encrypted ? RK4_UNP_VER_LZ29
+                      : e->method ? w->version : RK4_UNP_VER_WRITE);
     h[25] = (uint8_t)(RK4_METHOD_STORE + e->method);
     put16(h + 26, (unsigned)name_len);
     rk_store_le32(h + 28, (uint32_t)e->attributes);

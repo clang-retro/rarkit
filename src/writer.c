@@ -10,6 +10,7 @@
 #include "rarkit/checksum.h"
 
 #include "codec.h"
+#include "rarkit/rar4.h"
 #include "rarkit/rar5.h"
 #include "fileio.h"
 #include "format.h"
@@ -28,10 +29,12 @@ rk_status rk_writer_open(rk_writer *w, FILE *fp, rk_format format,
     w->start = rk_ftell(fp);
     if (format == RK_FORMAT_RAR5)
         w->ops = &rk_rar5_ops;
-    else if (format == RK_FORMAT_RAR4)
+    else if (format == RK_FORMAT_RAR4) {
         w->ops = &rk_rar4_ops;
-    else
+        w->version = RK4_UNP_VER_LZ29;
+    } else {
         return RK_E_ARG;
+    }
     return w->ops->write_main(w);
 }
 
@@ -54,6 +57,17 @@ rk_status rk_writer_set_solid(rk_writer *w, int solid)
     return w->ops->write_main(w);
 }
 
+rk_status rk_writer_set_version(rk_writer *w, unsigned version)
+{
+    if (w->format != RK_FORMAT_RAR4 || w->count > 0 ||
+        (version != RK4_UNP_VER_LZ29 && version != RK4_UNP_VER_LZ20))
+        return RK_E_ARG;
+    if (w->password && version != RK4_UNP_VER_LZ29)
+        return RK_E_UNSUPPORTED;
+    w->version = version;
+    return RK_OK;
+}
+
 rk_status rk_writer_set_password(rk_writer *w, const char *password,
                                  int headers)
 {
@@ -64,6 +78,8 @@ rk_status rk_writer_set_password(rk_writer *w, const char *password,
 
     if (w->count > 0 || n == 0 || n > 4 * 127 || w->password)
         return RK_E_ARG;
+    if (w->format == RK_FORMAT_RAR4 && w->version != RK4_UNP_VER_LZ29)
+        return RK_E_UNSUPPORTED;   /* older versions use other ciphers */
     w->password = (char *)malloc(n + 1);
     w->keys = (rk_keycache *)calloc(1, sizeof *w->keys);
     if (!w->password || !w->keys)
@@ -193,7 +209,9 @@ static rk_status next_volume(rk_writer *w)
 /* Return the codec that compresses the files of the archive. */
 static const rk_codec *pack_codec(const rk_writer *w)
 {
-    return w->format == RK_FORMAT_RAR5 ? &rk_codec_rar5 : &rk_codec_rar3;
+    if (w->format == RK_FORMAT_RAR5)
+        return &rk_codec_rar5;
+    return w->version == RK4_UNP_VER_LZ20 ? &rk_codec_rar2 : &rk_codec_rar3;
 }
 
 /* State for writing one data area and computing the checksums. */
@@ -512,9 +530,11 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
             log = w->solid ? RK_RAR5_MAX_DICT_LOG
                            : rk_rar5_dict_log(e->unpacked_size,
                                               RK_RAR5_MAX_DICT_LOG);
-        else
-            log = w->solid ? RK_RAR3_MAX_DICT_LOG
-                           : rk_rar3_dict_log(e->unpacked_size);
+        else {
+            unsigned max = w->version == RK4_UNP_VER_LZ20
+                         ? RK_RAR2_MAX_DICT_LOG : RK_RAR3_MAX_DICT_LOG;
+            log = w->solid ? max : rk_rar3_dict_log(e->unpacked_size, max);
+        }
         e->method = (unsigned)w->level;
         e->solid = w->solid && w->solid_started;
         e->priv = ((uint64_t)e->method << 7) | ((uint64_t)e->solid << 6) |

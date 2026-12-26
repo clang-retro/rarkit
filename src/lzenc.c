@@ -8,6 +8,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "lzenc.h"
+#include "rar_lz.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -63,6 +64,57 @@ unsigned lz_dist_slot(uint32_t dist, unsigned *nbits, uint32_t *extra)
     *nbits = bits;
     *extra = v & ((1u << bits) - 1);
     return 2 * (bits + 1) + ((v >> bits) & 1);
+}
+
+unsigned lz_rar_min_len(uint32_t dist)
+{
+    return dist <= 256 ? 2 : 3 + lz_rar_bonus(dist);
+}
+
+unsigned lz_rar_dist_class(uint32_t dist)
+{
+    return dist <= 256 ? 0 : 1 + lz_rar_bonus(dist);
+}
+
+unsigned lz_rar_dist_slot(uint32_t dist, unsigned *nbits, uint32_t *extra)
+{
+    uint32_t v = dist - 1;
+    if (v < 0x20000)
+        return lz_dist_slot(dist, nbits, extra);
+    if (v < 0x100000) {
+        *nbits = 16;
+        *extra = (v - 0x20000) & 0xFFFF;
+        return 34 + ((v - 0x20000) >> 16);
+    }
+    *nbits = 18;
+    *extra = (v - 0x100000) & 0x3FFFF;
+    return 48 + ((v - 0x100000) >> 18);
+}
+
+unsigned lz_rar_short_slot(uint32_t dist)
+{
+    unsigned s = 7;
+    while (rk_lz_sddecode[s] > dist - 1)
+        s--;
+    return s;
+}
+
+void lz_rar_class_prices(lzenc *e, unsigned rep_first, unsigned match_first)
+{
+    unsigned max = e->fmt->max_len, l, c, nb, ex;
+    uint32_t *mp = e->match_price;
+
+    for (l = 2; l <= max; l++) {
+        unsigned slot = lz_len_slot(l - 2, &nb, &ex);
+        e->rep_len_price[l] = e->price[rep_first + slot] + nb;
+    }
+    for (c = 0; c < LZ_CLASSES; c++, mp += max + 1) {
+        unsigned bonus = c > 0 ? c - 1 : 0;
+        for (l = 3 + bonus; l <= max; l++) {
+            unsigned slot = lz_len_slot(l - 3 - bonus, &nb, &ex);
+            mp[l] = e->price[match_first + slot] + nb;
+        }
+    }
 }
 
 /* ------------------------------------------------------------ tables */
@@ -292,10 +344,33 @@ rk_status lz_add_token(lzenc *e, const lztoken *t)
     return e->ntok - e->chunk_start == CHUNK_TOKENS ? end_chunk(e, 0) : RK_OK;
 }
 
-/* Change the distance history as the decoder does for a token. */
-static void track(uint32_t *rep, unsigned *last_len, const lztoken *t)
+/* Return the length that the decoder adds to a repeat at dist. */
+static unsigned rep_bonus(const lzformat *fmt, uint32_t dist)
+{
+    return fmt->rep_bonus ? fmt->rep_bonus(dist) : 0;
+}
+
+/*
+ * Change the distance history as the decoder does for a token.
+ *   fmt      - the format: it selects how a repeat changes the history.
+ *   rep      - the last four distances, newest first.
+ *   last_len - the length of the last match.
+ *   t        - the token.
+ */
+static void track(const lzformat *fmt, uint32_t *rep, unsigned *last_len,
+                  const lztoken *t)
 {
     unsigned i;
+    if (fmt->push_history && t->kind != TOK_LIT && t->kind != TOK_FILTER) {
+        /* RAR 2.0: every match adds its distance, also a repeat. */
+        uint32_t d = t->kind == TOK_MATCH ? t->val
+                   : t->kind == TOK_REP ? rep[t->val] : rep[0];
+        memmove(rep + 1, rep, 3 * sizeof rep[0]);
+        rep[0] = d;
+        if (t->kind != TOK_LAST)
+            *last_len = t->len;
+        return;
+    }
     if (t->kind == TOK_MATCH) {
         memmove(rep + 1, rep, 3 * sizeof rep[0]);
         rep[0] = t->val;
@@ -310,16 +385,18 @@ static void track(uint32_t *rep, unsigned *last_len, const lztoken *t)
 }
 
 /* Add a token that the parse selected. */
-static rk_status emit(lzenc *e, const lztoken *t)
+static rk_status emit(lzenc *e, const lztoken *sel)
 {
+    lztoken t = *sel;
+    t.bonus = t.kind == TOK_REP ? (uint8_t)rep_bonus(e->fmt, e->rep[t.val]) : 0;
     if (e->fmt->before_token) {
-        rk_status st = e->fmt->before_token(e, t);
+        rk_status st = e->fmt->before_token(e, &t);
         if (st != RK_OK)
             return st;
     }
-    e->fpos += t->len;
-    track(e->rep, &e->last_len, t);
-    return lz_add_token(e, t);
+    e->fpos += t.len;
+    track(e->fmt, e->rep, &e->last_len, &t);
+    return lz_add_token(e, &t);
 }
 
 /* ------------------------------------------------ greedy and lazy parse */
@@ -376,7 +453,7 @@ static choice best_at(lzenc *e, size_t pos)
         if (d == 0 || d > pos)
             continue;
         len = lzmf_match_len(&e->mf, pos, d);
-        if (len < 2)
+        if (len < 2 + rep_bonus(e->fmt, d))
             continue;
         consider(&best, TOK_REP, len, i);
         if (i == 0 && e->last_len >= 2 && len >= e->last_len)
@@ -512,14 +589,14 @@ static rk_status parse_span(lzenc *e, size_t left)
         lznode *cur = &node[i];
         size_t pos = p0 + i;
         uint32_t room = n - i;
-        unsigned k, len, lo, nm;
+        unsigned k, len, lo, nm, rb;
 
         if (i > 0) {
             /* The history after the token that reaches this node. */
             const lznode *from = &node[cur->from];
             memcpy(cur->rep, from->rep, sizeof cur->rep);
             cur->last_len = from->last_len;
-            track(cur->rep, &cur->last_len, &cur->t);
+            track(f, cur->rep, &cur->last_len, &cur->t);
         }
         /* Literal. */
         relax(node, i, i + 1, e->price[mf->buf[pos]], TOK_LIT, 1,
@@ -541,9 +618,10 @@ static rk_status parse_span(lzenc *e, size_t left)
             sym = e->price[f->sym_rep0 + k];
             if (len > room)
                 len = room;
-            for (lo = 2; lo <= len; lo++)
-                relax(node, i, i + lo, sym + e->rep_len_price[lo], TOK_REP,
-                      lo, k);
+            rb = rep_bonus(f, d);
+            for (lo = 2 + rb; lo <= len; lo++)
+                relax(node, i, i + lo, sym + e->rep_len_price[lo - rb],
+                      TOK_REP, lo, k);
             if (k == 0 && cur->last_len >= 2 && len >= cur->last_len)
                 relax(node, i, i + cur->last_len, e->price[f->sym_last],
                       TOK_LAST, cur->last_len, 0);

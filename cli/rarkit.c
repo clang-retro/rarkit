@@ -1,7 +1,7 @@
 /*
  * rarkit command - create, list, test and extract RAR archives.
  *
- *   rarkit a [-4] [-b] archive.rar path...   add files (stored)
+ *   rarkit a [-4|-2] [-b] [-mN] archive.rar path...   add files
  *   rarkit l archive.rar                list entries
  *   rarkit t archive.rar                test checksums
  *   rarkit x [-y] archive.rar [dir]     extract
@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "rarkit/rarkit.h"
+#include "rarkit/rar4.h"
 
 #include "platform.h"
 
@@ -36,13 +37,15 @@ static int usage(void)
     fputs("rarkit - archiver for the RAR 1.5 to 5.0 formats\n"
           "\n"
           "usage:\n"
-          "  rarkit a [-4] [-b] [-mN] [-s] [-pPW|-hpPW] [-vSIZE] archive.rar path...\n"
+          "  rarkit a [-4|-2] [-b] [-mN] [-s] [-pPW|-hpPW] [-vSIZE] archive.rar path...\n"
           "                                       create an archive\n"
           "  rarkit l [-pPW] archive.rar          list the contents\n"
           "  rarkit t [-pPW] archive.rar          test the checksums\n"
           "  rarkit x [-y] [-pPW] archive.rar [dir]  extract the files\n"
           "\n"
           "  -4  write the RAR 1.5 to 4.x format, not RAR 5.0\n"
+          "  -2  as -4, but compress with the RAR 2.0 algorithm, which\n"
+          "      RAR 2.x can extract (no password)\n"
           "  -b  store BLAKE2sp checksums, not CRC32 (RAR 5.0 only)\n"
           "  -mN compression level: 0 store, 1 fastest to 5 smallest,\n"
           "      3 if not given\n"
@@ -318,6 +321,7 @@ static int cmd_add(int argc, char **argv)
     rk_format format = RK_FORMAT_RAR5;
     FILE *fp;
     int i = 0, level = -1, solid = 0, headers = 0;
+    unsigned version = 0;   /* RAR 4.x algorithm: 0 for the default */
     uint64_t volume_size = 0;
     char *first = NULL;
     unsigned v;
@@ -328,6 +332,10 @@ static int cmd_add(int argc, char **argv)
             hash = RK_HASH_BLAKE2;
         else if (strcmp(argv[i], "-4") == 0)
             format = RK_FORMAT_RAR4;
+        else if (strcmp(argv[i], "-2") == 0) {
+            format = RK_FORMAT_RAR4;
+            version = RK4_UNP_VER_LZ20;
+        }
         else if (strcmp(argv[i], "-s") == 0)
             solid = 1;
         else if (strncmp(argv[i], "-hp", 3) == 0 && argv[i][3]) {
@@ -350,6 +358,10 @@ static int cmd_add(int argc, char **argv)
     }
     if (format == RK_FORMAT_RAR4 && hash == RK_HASH_BLAKE2) {
         fputs("rarkit: -b needs the RAR 5.0 format\n", stderr);
+        return EXIT_USAGE;
+    }
+    if (version && password) {
+        fputs("rarkit: -2 cannot be used with a password\n", stderr);
         return EXIT_USAGE;
     }
     if (hash == RK_HASH_BLAKE2 && password && volume_size) {
@@ -384,6 +396,8 @@ static int cmd_add(int argc, char **argv)
         st = rk_writer_set_level(&a.w, level);
     if (st == RK_OK && solid)
         st = rk_writer_set_solid(&a.w, 1);
+    if (st == RK_OK && version)
+        st = rk_writer_set_version(&a.w, version);
     if (st == RK_OK && password)
         st = rk_writer_set_password(&a.w, password, headers);
     if (st == RK_OK && volume_size)

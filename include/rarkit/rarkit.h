@@ -254,6 +254,8 @@ typedef struct rk_writer {
     rk_hash                      hash;
     int                          level;   /* 0: store; 1 to 5: compress */
     int                          solid;   /* one dictionary for all files */
+    unsigned                     version; /* RAR 4.x: unpack version of
+                                             compressed files (20 or 29) */
 
     /* Internal. */
     long long                    start;   /* position of the signature */
@@ -287,7 +289,7 @@ rk_status rk_writer_open(rk_writer *w, FILE *fp, rk_format format,
  *   level - 0 stores the data. 1 (fastest) to 5 (smallest) compress it.
  * Returns RK_OK, or RK_E_ARG if the level is not 0 to 5. A new writer
  * stores the data. RAR 5.0 archives use the RAR 5.0 algorithm, RAR 4.x
- * archives use the RAR 2.9 algorithm.
+ * archives use the algorithm that rk_writer_set_version selects.
  */
 rk_status rk_writer_set_level(rk_writer *w, int level);
 
@@ -301,6 +303,18 @@ rk_status rk_writer_set_level(rk_writer *w, int level);
  * Returns RK_OK, RK_E_ARG if entries were added, or RK_E_IO.
  */
 rk_status rk_writer_set_solid(rk_writer *w, int solid);
+
+/*
+ * Select the algorithm of compressed files in a RAR 4.x archive, by its
+ * unpack version. Call it before the first rk_writer_add.
+ *   w       - the writer.
+ *   version - 29: the RAR 2.9 algorithm, for RAR 3.x and later (the
+ *             default). 20: the RAR 2.0 algorithm, for RAR 2.x and later.
+ * Returns RK_OK, RK_E_ARG if the format is not RAR 4.x, the version is
+ * not known or entries were added, or RK_E_UNSUPPORTED if the archive
+ * has a password (rarkit encrypts only with the RAR 2.9 cipher).
+ */
+rk_status rk_writer_set_version(rk_writer *w, unsigned version);
 
 /*
  * Encrypt the data of the files that are added next, and optionally all

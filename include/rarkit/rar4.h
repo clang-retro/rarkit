@@ -94,10 +94,12 @@ enum {
 #define RK4_METHOD_STORE 0x30
 
 /*
- * UNP_VER is 10 * major + minor. rarkit writes 2.0 for stored files, and
- * 2.9 (the RAR 3.x and 4.x algorithm) for compressed files.
+ * UNP_VER is 10 * major + minor. rarkit writes 2.0 for stored files. For
+ * compressed files it writes 2.9 (the RAR 3.x and 4.x algorithm, the
+ * default) or 2.0 (the RAR 2.x algorithm).
  */
 #define RK4_UNP_VER_WRITE 20
+#define RK4_UNP_VER_LZ20  20
 #define RK4_UNP_VER_LZ29  29
 
 #ifdef __cplusplus
