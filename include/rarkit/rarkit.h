@@ -158,6 +158,13 @@ typedef struct rk_writer {
     const struct rk_format_ops  *ops;
     rk_hash                      hash;
     int                          level;   /* 0: store; 1 to 5: compress */
+    int                          solid;   /* one dictionary for all files */
+
+    /* Internal. */
+    long long                    start;   /* position of the signature */
+    unsigned long                count;   /* entries added */
+    int                          solid_started; /* a file was compressed */
+    void                        *pack_state;    /* solid encoder state */
 } rk_writer;
 
 /*
@@ -181,6 +188,18 @@ rk_status rk_writer_open(rk_writer *w, FILE *fp, rk_format format,
  */
 rk_status rk_writer_set_level(rk_writer *w, int level);
 
+/*
+ * Make a solid archive: each compressed file continues the dictionary of
+ * the file before it, so similar files compress much better. Call it
+ * before the first rk_writer_add. To extract one file, a reader must
+ * decompress the files before it.
+ *   w     - the writer.
+ *   solid - nonzero for a solid archive.
+ * Returns RK_OK, RK_E_ARG if entries were added, RK_E_UNSUPPORTED if the
+ * format is not RAR 5.0, or RK_E_IO.
+ */
+rk_status rk_writer_set_solid(rk_writer *w, int solid);
+
 /* A source that gives file data. Returns bytes read, 0 at end, -1 on error. */
 typedef long (*rk_source_fn)(void *ctx, void *buf, size_t len);
 
@@ -199,7 +218,8 @@ rk_status rk_writer_add(rk_writer *w, rk_entry *e,
                         rk_source_fn source, void *ctx);
 
 /*
- * Finish the archive. The caller closes the stream.
+ * Finish the archive and free the writer state. The caller closes the
+ * stream. Call it also after an error, to free the state.
  * Returns RK_OK or RK_E_IO.
  */
 rk_status rk_writer_close(rk_writer *w);

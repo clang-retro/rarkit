@@ -4,7 +4,8 @@
 # Usage: roundtrip.sh path/to/rarkit work-dir
 #
 # Makes a test tree, archives it with rarkit (RAR 5.0 stored, RAR 5.0
-# compressed at levels 1, 3 and 5, RAR 5.0 with BLAKE2sp, and RAR 4.x),
+# compressed at levels 1, 3 and 5, solid, RAR 5.0 with BLAKE2sp, and RAR
+# 4.x),
 # then extracts it with rarkit and with each outside reader that is
 # installed (bsdtar, 7z, unrar). Each extracted tree must be equal to the
 # source tree.
@@ -66,11 +67,12 @@ if command -v 7z >/dev/null 2>&1 &&
     seven_rar=1
 fi
 
-for mode in store m1 m3 blake2 rar4; do
+for mode in store m1 m3 solid blake2 rar4; do
     case $mode in
         store)  flag="-m0" ;;
         m1)     flag="-m1" ;;
         m3)     flag="" ;;          # the default level
+        solid)  flag="-s -m4" ;;
         blake2) flag="-b -m5" ;;
         rar4)   flag="-4" ;;
     esac

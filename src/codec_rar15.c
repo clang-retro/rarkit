@@ -507,5 +507,5 @@ done:
 }
 
 const rk_codec rk_codec_rar15 = {
-    "rar15", rar15_accepts, rar15_unpack, rar15_free, NULL
+    "rar15", rar15_accepts, rar15_unpack, rar15_free, NULL, NULL
 };

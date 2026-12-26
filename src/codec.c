@@ -77,7 +77,7 @@ rk_status rk_source_at_end(rk_source_fn in, void *in_ctx)
 }
 
 const rk_codec rk_codec_store = {
-    "store", store_accepts, store_unpack, NULL, store_pack
+    "store", store_accepts, store_unpack, NULL, store_pack, NULL
 };
 
 static const rk_codec *const codec_table[] = {

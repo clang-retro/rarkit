@@ -239,7 +239,7 @@ rk_status lzmf_init(lzmf *mf, rk_source_fn in, void *in_ctx, uint64_t size,
 
     /* Two dictionaries and the look-ahead, or less for a small source. */
     want = (uint64_t)mf->dict * 2 + look_ahead(mf);
-    if (size + 8 < want)
+    if (!cfg->more && size + 8 < want)
         want = size + 8;
     mf->size = (size_t)want;
     mf->buf = (uint8_t *)calloc(1, mf->size);
@@ -262,6 +262,15 @@ void lzmf_free(lzmf *mf)
     free(mf->prev);
     mf->buf = NULL;
     mf->head = mf->head3 = mf->prev = NULL;
+}
+
+void lzmf_next_source(lzmf *mf, rk_source_fn in, void *in_ctx,
+                      uint64_t size)
+{
+    mf->in = in;
+    mf->in_ctx = in_ctx;
+    mf->remain = size;
+    mf->err = RK_OK;
 }
 
 /* Move the oldest dictionary out of the buffer. */

@@ -128,6 +128,9 @@ typedef struct lzmf_cfg {
     size_t   ahead;        /* bytes after pos that the caller looks at
                               before it moves pos, besides the match */
     int      tree;         /* nonzero: binary trees, not chains */
+    int      more;         /* nonzero: more sources follow (solid), so
+                              the buffer is not made smaller for a
+                              small source */
 } lzmf_cfg;
 
 /*
@@ -144,6 +147,17 @@ rk_status lzmf_init(lzmf *mf, rk_source_fn in, void *in_ctx, uint64_t size,
 
 /* Free the state. */
 void lzmf_free(lzmf *mf);
+
+/*
+ * Continue with a new source after the current one ended. The data of
+ * the new source follows the old data, so matches can go back into it.
+ *   mf     - the state. The old source must be fully read.
+ *   in     - the new source.
+ *   in_ctx - passed to in.
+ *   size   - the number of bytes that the new source gives.
+ */
+void lzmf_next_source(lzmf *mf, rk_source_fn in, void *in_ctx,
+                      uint64_t size);
 
 /*
  * Read more data when the look-ahead is short.

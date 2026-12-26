@@ -402,5 +402,5 @@ done:
 }
 
 const rk_codec rk_codec_rar2 = {
-    "rar20", rar2_accepts, rar2_unpack, rar2_free, NULL
+    "rar20", rar2_accepts, rar2_unpack, rar2_free, NULL, NULL
 };

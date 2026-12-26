@@ -32,7 +32,7 @@ static int usage(void)
     fputs("rarkit - archiver for the RAR 1.5 to 5.0 formats\n"
           "\n"
           "usage:\n"
-          "  rarkit a [-4] [-b] [-mN] archive.rar path...  create an archive\n"
+          "  rarkit a [-4] [-b] [-mN] [-s] archive.rar path...  create an archive\n"
           "  rarkit l archive.rar               list the contents\n"
           "  rarkit t archive.rar               test the checksums\n"
           "  rarkit x [-y] archive.rar [dir]    extract the files\n"
@@ -41,6 +41,7 @@ static int usage(void)
           "  -b  store BLAKE2sp checksums, not CRC32 (RAR 5.0 only)\n"
           "  -mN compression level: 0 store, 1 fastest to 5 smallest,\n"
           "      3 if not given (RAR 5.0 only; RAR 4.x is stored)\n"
+          "  -s  solid archive: smaller for many similar files (RAR 5.0)\n"
           "  -y  replace files that exist\n", stderr);
     return EXIT_USAGE;
 }
@@ -210,7 +211,7 @@ static int cmd_add(int argc, char **argv)
     rk_hash hash = RK_HASH_CRC32;
     rk_format format = RK_FORMAT_RAR5;
     FILE *fp;
-    int i = 0, level = -1;
+    int i = 0, level = -1, solid = 0;
     rk_status st;
 
     for (; i < argc && argv[i][0] == '-'; i++) {
@@ -218,6 +219,8 @@ static int cmd_add(int argc, char **argv)
             hash = RK_HASH_BLAKE2;
         else if (strcmp(argv[i], "-4") == 0)
             format = RK_FORMAT_RAR4;
+        else if (strcmp(argv[i], "-s") == 0)
+            solid = 1;
         else if (strncmp(argv[i], "-m", 2) == 0 && argv[i][2] >= '0' &&
                  argv[i][2] <= '5' && argv[i][3] == 0)
             level = argv[i][2] - '0';
@@ -234,6 +237,10 @@ static int cmd_add(int argc, char **argv)
     }
     if (level < 0)
         level = format == RK_FORMAT_RAR5 ? 3 : 0;
+    if (solid && level == 0) {
+        fputs("rarkit: -s needs compression (RAR 5.0, -m1 to -m5)\n", stderr);
+        return EXIT_USAGE;
+    }
     if (argc - i < 2)
         return usage();
 
@@ -247,6 +254,8 @@ static int cmd_add(int argc, char **argv)
     st = rk_writer_open(&a.w, fp, format, hash);
     if (st == RK_OK)
         st = rk_writer_set_level(&a.w, level);
+    if (st == RK_OK && solid)
+        st = rk_writer_set_solid(&a.w, 1);
     for (; st == RK_OK && i < argc; i++)
         if (add_path(&a, argv[i]))
             st = a.fatal;
