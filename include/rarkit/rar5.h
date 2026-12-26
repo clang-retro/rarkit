@@ -68,6 +68,12 @@ enum {
     RK_FHEXTRA_SUBDATA = 0x07
 };
 
+/* Encryption record and archive encryption header flags. */
+enum {
+    RK_CRYPT_PSWCHECK = 0x0001,  /* password check value is present */
+    RK_CRYPT_TWEAK    = 0x0002   /* checksums are changed with the key */
+};
+
 /* File time record flags. */
 enum {
     RK_HTIME_UNIX  = 0x0001,

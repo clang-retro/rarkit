@@ -13,6 +13,7 @@
 #include "bytes.h"
 #include "fileio.h"
 #include "format.h"
+#include "rarcrypt.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -304,6 +305,81 @@ static int decode_name(const uint8_t *p, size_t len, unsigned flags,
 
 /* ============================================================= reading */
 
+/* The size of a header block in an archive: plain, or salt + AES blocks. */
+static long long stored_head_size(const rk_reader *r, unsigned size)
+{
+    return r->head_cbc ? RK_RAR3_SALT_LEN + (long long)((size + 15) & ~15u)
+                       : (long long)size;
+}
+
+/*
+ * Read one whole header block.
+ *   r        - the reader. With r->head_cbc, the block is encrypted.
+ *   pos      - the block position.
+ *   out      - receives the header bytes (HEAD_SIZE of them). The caller
+ *              frees it, also on error.
+ *   size     - receives HEAD_SIZE.
+ *   data_pos - receives the position after the stored header.
+ * Returns RK_OK, RK_EOF at the end of the file, RK_E_FORMAT, RK_E_IO,
+ * RK_E_NOMEM, or an error of the key derivation.
+ */
+static rk_status read_head(rk_reader *r, long long pos, uint8_t **out,
+                           unsigned *size, long long *data_pos)
+{
+    uint8_t first[16];
+    size_t got, want;
+    rk_cbc cbc;
+
+    *out = NULL;
+    if (rk_fseek(r->fp, pos, SEEK_SET))
+        return RK_E_IO;
+    if (r->head_cbc) {
+        uint8_t salt[RK_RAR3_SALT_LEN];
+        rk_crypt info;
+        rk_keys k;
+        rk_status st;
+
+        got = fread(salt, 1, sizeof salt, r->fp);
+        if (got == 0)
+            return RK_EOF;
+        if (got < sizeof salt || fread(first, 1, 16, r->fp) != 16)
+            return RK_E_FORMAT;
+        memset(&info, 0, sizeof info);
+        info.method = RK_CRYPT_AES128;
+        memcpy(info.salt, salt, sizeof salt);
+        st = rk_reader_keys(r, &info, &k);
+        if (st != RK_OK)
+            return st;
+        rk_cbc_init(&cbc, &info, &k);
+        {
+            rk_cbc tmp = cbc;
+            rk_aes_cbc_decrypt(&tmp.aes, tmp.iv, first, 16);
+        }
+        got = 16;
+    } else {
+        got = fread(first, 1, RK4_BASE_SIZE, r->fp);
+        if (got == 0)
+            return RK_EOF;   /* archives without an end block */
+    }
+    if (got < RK4_BASE_SIZE)
+        return RK_E_FORMAT;
+    *size = get16(first + 5);
+    if (*size < RK4_BASE_SIZE)
+        return RK_E_FORMAT;
+
+    want = r->head_cbc ? (*size + 15) & ~15u : *size;
+    *out = (uint8_t *)malloc(want);
+    if (!*out)
+        return RK_E_NOMEM;
+    if (rk_fseek(r->fp, pos + (r->head_cbc ? RK_RAR3_SALT_LEN : 0), SEEK_SET) ||
+        fread(*out, 1, want, r->fp) != want)
+        return RK_E_FORMAT;
+    if (r->head_cbc)
+        rk_aes_cbc_decrypt(&cbc.aes, cbc.iv, *out, want);
+    *data_pos = pos + stored_head_size(r, *size);
+    return RK_OK;
+}
+
 /* Read the marker block's next block: the archive header. */
 static rk_status rar4_read_main(rk_reader *r)
 {
@@ -320,24 +396,48 @@ static rk_status rar4_read_main(rk_reader *r)
     /* HEAD_CRC covers HEAD_TYPE to RESERVED2. */
     if (get16(h) != head_crc(h + 2, RK4_MAIN_SIZE - 2))
         return RK_E_CRC;
-    if (flags & RK4_MHD_PASSWORD)
-        return RK_E_UNSUPPORTED;
 
     r->archive_flags = flags;
     r->solid = (flags & RK4_MHD_SOLID) != 0;
     r->volume = (flags & RK4_MHD_VOLUME) != 0;
     /* A larger header holds an old style comment; it is skipped. */
     r->next_block += size;
+
+    /*
+     * Encrypted headers: each block after this one starts with a salt.
+     * There is no check value, so a wrong password shows as a header
+     * CRC error in the next block.
+     */
+    if (flags & RK4_MHD_PASSWORD) {
+        uint8_t *h = NULL;
+        long long data_pos;
+        rk_status st;
+        if (!r->password)
+            return RK_E_PASSWORD;
+        r->head_cbc = (rk_cbc *)calloc(1, sizeof *r->head_cbc);
+        if (!r->head_cbc)
+            return RK_E_NOMEM;
+        st = read_head(r, r->next_block, &h, &size, &data_pos);
+        if (st == RK_OK && get16(h) != head_crc(h + 2, size - 2) &&
+            h[2] != RK4_HEAD_FILE)
+            st = RK_E_PASSWORD;
+        if (st == RK_E_FORMAT || st == RK_E_CRC)
+            st = RK_E_PASSWORD;
+        free(h);
+        if (st == RK_EOF)
+            st = RK_OK;
+        return st;
+    }
     return RK_OK;
 }
 
 /*
  * Decode a file header in memory.
- *   r, pos - the reader and the header position.
+ *   r, data_pos - the reader and the position after the header.
  *   h, size - the header bytes (HEAD_SIZE bytes).
  *   e      - receives the entry.
  */
-static rk_status parse_file_header(rk_reader *r, long long pos,
+static rk_status parse_file_header(rk_reader *r, long long data_pos,
                                    const uint8_t *h, unsigned size,
                                    rk_entry *e)
 {
@@ -388,13 +488,26 @@ static rk_status parse_file_header(rk_reader *r, long long pos,
     e->is_dir = (flags & RK4_LHD_WINDOWMASK) == RK4_LHD_DIRECTORY;
     e->solid = (flags & RK4_LHD_SOLID) != 0;
     e->encrypted = (flags & RK4_LHD_PASSWORD) != 0;
+    if (e->encrypted) {
+        /*
+         * RAR 2.9 and later use AES-128 with an 8-byte salt after the
+         * name. Older versions use other ciphers.
+         */
+        unsigned salt_pos = name_pos + name_size;
+        e->crypt.method = RK_CRYPT_OLD;
+        if (e->version >= 29 && (flags & RK4_LHD_SALT) &&
+            salt_pos + RK_RAR3_SALT_LEN <= size) {
+            e->crypt.method = RK_CRYPT_AES128;
+            memcpy(e->crypt.salt, h + salt_pos, RK_RAR3_SALT_LEN);
+        }
+    }
     e->split = (flags & (RK4_LHD_SPLIT_BEFORE | RK4_LHD_SPLIT_AFTER)) != 0;
     if (e->method == 0)
         strcpy(e->method_text, "store");
     else
         sprintf(e->method_text, "m%u v%u", e->method, e->version);
 
-    e->data_offset = pos + size;
+    e->data_offset = data_pos;
     r->next_block = e->data_offset + (long long)pack;
     return RK_OK;
 }
@@ -403,54 +516,68 @@ static rk_status parse_file_header(rk_reader *r, long long pos,
 static rk_status rar4_read_entry(rk_reader *r, rk_entry *e)
 {
     for (;;) {
-        uint8_t base[RK4_BASE_SIZE + 4];
-        long long pos = r->next_block;
+        long long pos = r->next_block, data_pos;
         unsigned type, flags, size;
-        size_t got;
+        uint8_t *h;
+        rk_status st = read_head(r, pos, &h, &size, &data_pos);
 
-        if (rk_fseek(r->fp, pos, SEEK_SET))
-            return RK_E_IO;
-        got = fread(base, 1, sizeof base, r->fp);
-        if (got == 0)
-            return RK_EOF;   /* archives without an end block */
-        if (got < RK4_BASE_SIZE)
-            return RK_E_FORMAT;
-        type = base[2];
-        flags = get16(base + 3);
-        size = get16(base + 5);
-        if (size < RK4_BASE_SIZE)
-            return RK_E_FORMAT;
-        if (type == RK4_HEAD_ENDARC)
+        if (st != RK_OK) {
+            free(h);
+            return st;
+        }
+        type = h[2];
+        flags = get16(h + 3);
+        if (type == RK4_HEAD_ENDARC) {
+            free(h);
             return RK_EOF;   /* data after this block is not archive data */
-
+        }
         if (type == RK4_HEAD_FILE) {
-            uint8_t *h;
-            rk_status st;
-            if (size < RK4_FILE_SIZE)
-                return RK_E_FORMAT;
-            h = (uint8_t *)malloc(size);
-            if (!h)
-                return RK_E_NOMEM;
-            if (rk_fseek(r->fp, pos, SEEK_SET) ||
-                fread(h, 1, size, r->fp) != size)
-                st = RK_E_FORMAT;
-            else
-                st = parse_file_header(r, pos, h, size, e);
+            st = size < RK4_FILE_SIZE ? RK_E_FORMAT
+                                      : parse_file_header(r, data_pos, h, size, e);
             free(h);
             return st;
         }
 
-        /* Other blocks: skip HEAD_SIZE, and ADD_SIZE if present. */
-        r->next_block = pos + size;
+        /* Other blocks: skip the header, and ADD_SIZE if present. */
+        r->next_block = data_pos;
         if (flags & RK4_HFL_LONG_BLOCK) {
-            if (got < RK4_BASE_SIZE + 4 || size < RK4_BASE_SIZE + 4)
+            if (size < RK4_BASE_SIZE + 4) {
+                free(h);
                 return RK_E_FORMAT;
-            r->next_block += get32(base + 7);
+            }
+            r->next_block += get32(h + 7);
         }
+        free(h);
     }
 }
 
 /* ============================================================= writing */
+
+/*
+ * Write one header block. With encrypted headers, the block is the salt,
+ * then the header in AES-128 CBC, padded with zeros to 16 bytes.
+ */
+static rk_status write_head(rk_writer *w, uint8_t *h, size_t size)
+{
+    uint8_t *buf;
+    size_t padded = (size + 15) & ~(size_t)15;
+    rk_cbc cbc;
+    rk_status st;
+
+    if (!w->head_cbc)
+        return rk_write_all(w->fp, h, size);
+    buf = (uint8_t *)calloc(1, padded);
+    if (!buf)
+        return RK_E_NOMEM;
+    memcpy(buf, h, size);
+    cbc = *w->head_cbc;
+    rk_aes_cbc_encrypt(&cbc.aes, cbc.iv, buf, padded);
+    st = rk_write_all(w->fp, w->crypt.salt, RK_RAR3_SALT_LEN);
+    if (st == RK_OK)
+        st = rk_write_all(w->fp, buf, padded);
+    free(buf);
+    return st;
+}
 
 /* Write the marker block and the archive header. */
 static rk_status rar4_write_main(rk_writer *w)
@@ -465,7 +592,8 @@ static rk_status rar4_write_main(rk_writer *w)
         return st;
     memset(h, 0, sizeof h);
     h[2] = RK4_HEAD_MAIN;
-    put16(h + 3, w->solid ? RK4_MHD_SOLID : 0);   /* flags */
+    put16(h + 3, (w->solid ? RK4_MHD_SOLID : 0) |      /* flags */
+                 (w->head_cbc ? RK4_MHD_PASSWORD : 0));
     put16(h + 5, RK4_MAIN_SIZE);     /* RESERVED1 and RESERVED2 are 0 */
     put16(h, head_crc(h + 2, RK4_MAIN_SIZE - 2));
     return rk_write_all(w->fp, h, sizeof h);
@@ -489,9 +617,10 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
      * keep its length. The packed size of a compressed file is known only
      * at the end, so a file near 4 GB gets the 64-bit fields before.
      */
-    int large = e->unpacked_size > (e->method ? 0xE0000000u : 0xFFFFFFFFu);
+    int large = e->unpacked_size >
+                (e->method || e->encrypted ? 0xE0000000u : 0xFFFFFFFFu);
     size_t name_pos = RK4_FILE_SIZE + (large ? 8 : 0);
-    size_t size = name_pos + name_len;
+    size_t size = name_pos + name_len + (e->encrypted ? RK_RAR3_SALT_LEN : 0);
     unsigned flags = RK4_HFL_LONG_BLOCK;
     uint8_t *h;
     rk_status st;
@@ -509,6 +638,8 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
         flags |= (unsigned)RK_COMP_DICTLOG(e->priv) << 5;   /* 64 KB << n */
     if (e->solid)
         flags |= RK4_LHD_SOLID;
+    if (e->encrypted)
+        flags |= RK4_LHD_PASSWORD | RK4_LHD_SALT;
     if (large)
         flags |= RK4_LHD_LARGE;
     if (!is_ascii(e->name))
@@ -525,7 +656,8 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     h[15] = (uint8_t)host;
     rk_store_le32(h + 16, e->data_crc);
     rk_store_le32(h + 20, unix_to_dos(e->has_mtime ? e->mtime : 0));
-    h[24] = e->method ? RK4_UNP_VER_LZ29 : RK4_UNP_VER_WRITE;
+    /* RAR 2.9 is also the version of the AES encryption. */
+    h[24] = e->method || e->encrypted ? RK4_UNP_VER_LZ29 : RK4_UNP_VER_WRITE;
     h[25] = (uint8_t)(RK4_METHOD_STORE + e->method);
     put16(h + 26, (unsigned)name_len);
     rk_store_le32(h + 28, (uint32_t)e->attributes);
@@ -535,9 +667,11 @@ static rk_status rar4_write_entry(rk_writer *w, const rk_entry *e)
     }
     for (i = 0; i < name_len; i++)
         h[name_pos + i] = (uint8_t)(e->name[i] == '/' ? '\\' : e->name[i]);
+    if (e->encrypted)
+        memcpy(h + name_pos + name_len, e->crypt.salt, RK_RAR3_SALT_LEN);
 
     put16(h, head_crc(h + 2, size - 2));
-    st = rk_write_all(w->fp, h, size);
+    st = write_head(w, h, size);
     free(h);
     return st;
 }
@@ -550,7 +684,7 @@ static rk_status rar4_write_end(rk_writer *w)
     put16(h + 3, RK4_HFL_SKIP_IF_UNKNOWN);
     put16(h + 5, RK4_BASE_SIZE);
     put16(h, head_crc(h + 2, RK4_BASE_SIZE - 2));
-    return rk_write_all(w->fp, h, sizeof h);
+    return write_head(w, h, sizeof h);
 }
 
 const rk_format_ops rk_rar4_ops = {

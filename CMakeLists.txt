@@ -20,6 +20,7 @@ add_library(rarkit
   src/codec_rar3.c
   src/codec_rar2.c
   src/codec_rar15.c
+  src/crypto.c
   src/lzpack.c
   src/lzenc.c
   src/pack_rar3.c
@@ -27,6 +28,7 @@ add_library(rarkit
   src/x86filter.c
   src/ppmd_h.c
   src/rar4.c
+  src/rarcrypt.c
   src/rar5.c
   src/reader.c
   src/writer.c)

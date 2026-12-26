@@ -17,7 +17,7 @@ libarchive/test_read_format_rar5_leftshift2.rar 2
 libarchive/test_read_format_rar5_multiple_files.rar 0
 libarchive/test_read_format_rar5_multiple_files_solid.rar 0
 libarchive/test_read_format_rar5_nonempty_dir_stream.rar 2
-libarchive/test_read_format_rar5_only_crypt_exfld.rar 1
+libarchive/test_read_format_rar5_only_crypt_exfld.rar 11
 libarchive/test_read_format_rar5_owner.rar 0
 libarchive/test_read_format_rar5_readtables_overflow.rar 2
 libarchive/test_read_format_rar5_solid.rar 0
@@ -32,9 +32,12 @@ libarchive/test_read_format_rar5_window_buf_and_size_desync.rar 2
 libarchive/test_read_format_rar_binary_data.rar 0
 libarchive/test_read_format_rar_compress_best.rar 0
 libarchive/test_read_format_rar_compress_normal.rar 0
-libarchive/test_read_format_rar_encryption_data.rar 1
-libarchive/test_read_format_rar_encryption_header.rar 2
-libarchive/test_read_format_rar_encryption_partially.rar 1
+libarchive/test_read_format_rar_encryption_data.rar 11
+libarchive/test_read_format_rar_encryption_data.rar 0 12345678
+libarchive/test_read_format_rar_encryption_header.rar 11
+libarchive/test_read_format_rar_encryption_header.rar 0 12345678
+libarchive/test_read_format_rar_encryption_partially.rar 11
+libarchive/test_read_format_rar_encryption_partially.rar 0 12345678
 libarchive/test_read_format_rar_endarc_huge.rar 2
 libarchive/test_read_format_rar_filter.rar 0
 libarchive/test_read_format_rar_invalid1.rar 2
@@ -57,7 +60,9 @@ rarfile/ctime4.rar 0
 rarfile/rar15-comment-lock.rar 0
 rarfile/rar15-comment.rar 0
 rarfile/rar202-comment-nopsw.rar 0
-rarfile/rar3-comment-hpsw.rar 2
+rarfile/rar3-comment-hpsw.rar 11
+rarfile/rar3-comment-hpsw.rar 0 password
+rarfile/rar3-comment-hpsw.rar 11 wrong
 rarfile/rar3-comment-plain.rar 0
 rarfile/rar3-readonly-unix.rar 0
 rarfile/rar3-readonly-win.rar 0
@@ -69,3 +74,15 @@ rarfile/rar5-times.rar 0
 rarfile/seektest.rar 0
 rarfile/unicode.rar 0
 rarfile/unicode2.rar 0
+rarfile/rar3-comment-psw.rar 11
+rarfile/rar3-comment-psw.rar 0 password
+rarfile/rar5-psw.rar 11
+rarfile/rar5-psw.rar 0 password
+rarfile/rar5-psw.rar 11 wrong
+rarfile/rar5-hpsw.rar 11
+rarfile/rar5-hpsw.rar 0 password
+rarfile/rar5-hpsw.rar 11 wrong
+rarfile/rar5-psw-blake.rar 11
+rarfile/rar5-psw-blake.rar 0 password
+rarfile/rar5-psw-blake.rar 11 wrong
+rarfile/rar202-comment-psw.rar 1

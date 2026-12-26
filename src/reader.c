@@ -9,12 +9,14 @@
 #include "codec.h"
 #include "fileio.h"
 #include "format.h"
+#include "rarcrypt.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 /* Search limit for the signature: the largest SFX module (technotes). */
 #define MAX_SFX (1024L * 1024L)
+#define DEC_BUF 65536   /* decrypted bytes read at a time */
 
 /* The formats, in the order the signature search tests them. */
 static const rk_format_ops *const formats[] = { &rk_rar5_ops, &rk_rar4_ops };
@@ -30,6 +32,7 @@ const char *rk_strerror(rk_status st)
     case RK_E_UNSUPPORTED: return "feature is not supported";
     case RK_E_NOMEM:       return "out of memory";
     case RK_E_ARG:         return "bad argument";
+    case RK_E_PASSWORD:    return "password is missing or wrong, or the data is damaged";
     }
     return "unknown error";
 }
@@ -103,20 +106,54 @@ done:
 
 rk_status rk_reader_open(rk_reader *r, FILE *fp)
 {
+    return rk_reader_open_password(r, fp, NULL);
+}
+
+rk_status rk_reader_open_password(rk_reader *r, FILE *fp,
+                                  const char *password)
+{
     rk_status st;
     memset(r, 0, sizeof *r);
     r->fp = fp;
+    if (password) {
+        size_t n = strlen(password) + 1;
+        r->password = (char *)malloc(n);
+        if (!r->password)
+            return RK_E_NOMEM;
+        memcpy(r->password, password, n);
+    }
     st = find_signature(r);
     if (st == RK_OK)
         st = r->ops->read_main(r);
+    /* On error, release the memory here: the caller does not close. */
+    if (st != RK_OK)
+        rk_reader_close(r);
     return st;
 }
+
+rk_status rk_reader_keys(rk_reader *r, const rk_crypt *info, rk_keys *k)
+{
+    rk_status st;
+    if (!r->password)
+        return RK_E_PASSWORD;
+    if (!r->keys) {
+        r->keys = (rk_keycache *)calloc(1, sizeof *r->keys);
+        if (!r->keys)
+            return RK_E_NOMEM;
+    }
+    st = rk_crypt_keys(r->keys, r->password, info->method, info->kdf_count,
+                       info->salt, k);
+    if (st == RK_OK && info->method == RK_CRYPT_AES256 && info->has_check &&
+        !rk_rar5_check_ok(k, info->check))
+        st = RK_E_PASSWORD;
+    return st;
+}
+
 
 /* Return 1 if a codec must see this entry to unpack later entries. */
 static int needs_unpack_for_state(const rk_reader *r, const rk_entry *e)
 {
-    return r->solid && !e->is_dir && e->method != 0 &&
-           !e->encrypted && !e->split;
+    return r->solid && !e->is_dir && e->method != 0 && !e->split;
 }
 
 rk_status rk_reader_next(rk_reader *r, rk_entry *e)
@@ -131,7 +168,8 @@ rk_status rk_reader_next(rk_reader *r, rk_entry *e)
         r->skipped = NULL;
         st = rk_reader_unpack(r, prev, NULL, NULL);
         free(prev);
-        if (st != RK_OK && st != RK_E_CRC)
+        /* Listing an encrypted archive without a password goes on. */
+        if (st != RK_OK && st != RK_E_CRC && st != RK_E_PASSWORD)
             return st;
     }
 
@@ -163,12 +201,26 @@ void rk_reader_close(rk_reader *r)
     reset_codec_state(r);
     free(r->skipped);
     r->skipped = NULL;
+    if (r->password) {
+        memset(r->password, 0, strlen(r->password));
+        free(r->password);
+        r->password = NULL;
+    }
+    if (r->keys)
+        memset(r->keys, 0, sizeof *r->keys);
+    free(r->keys);
+    free(r->head_cbc);
+    r->keys = NULL;
+    r->head_cbc = NULL;
 }
 
 /* State for reading one data area and checking the unpacked bytes. */
 typedef struct unpack_ctx {
     FILE        *fp;
     uint64_t     left;     /* packed bytes not yet read */
+    rk_cbc      *cbc;      /* set for encrypted data */
+    uint8_t      dbuf[DEC_BUF];  /* decrypted bytes */
+    size_t       dlen, dpos;
     rk_sink_fn   sink;
     void        *sink_ctx;
     uint32_t     crc;
@@ -177,9 +229,8 @@ typedef struct unpack_ctx {
 } unpack_ctx;
 
 /* Read packed bytes, limited to the data area. */
-static long unpack_read(void *ctx, void *buf, size_t len)
+static long raw_read(unpack_ctx *u, void *buf, size_t len)
 {
-    unpack_ctx *u = (unpack_ctx *)ctx;
     size_t got;
     if ((uint64_t)len > u->left)
         len = (size_t)u->left;
@@ -190,6 +241,39 @@ static long unpack_read(void *ctx, void *buf, size_t len)
         return ferror(u->fp) ? -1 : 0;
     u->left -= got;
     return (long)got;
+}
+
+/*
+ * Give packed bytes to the codec. Encrypted data is read and decrypted
+ * in whole 16-byte blocks; the data area size is a multiple of 16.
+ */
+static long unpack_read(void *ctx, void *buf, size_t len)
+{
+    unpack_ctx *u = (unpack_ctx *)ctx;
+    if (!u->cbc)
+        return raw_read(u, buf, len);
+    if (u->dpos == u->dlen) {
+        size_t got = 0;
+        while (got < DEC_BUF) {
+            long n = raw_read(u, u->dbuf + got, DEC_BUF - got);
+            if (n < 0)
+                return -1;
+            if (n == 0)
+                break;
+            got += (size_t)n;
+        }
+        got &= ~(size_t)15;   /* a partial block is damaged data: drop it */
+        if (got == 0)
+            return 0;
+        rk_aes_cbc_decrypt(&u->cbc->aes, u->cbc->iv, u->dbuf, got);
+        u->dlen = got;
+        u->dpos = 0;
+    }
+    if (len > u->dlen - u->dpos)
+        len = u->dlen - u->dpos;
+    memcpy(buf, u->dbuf + u->dpos, len);
+    u->dpos += len;
+    return (long)len;
 }
 
 /* Receive unpacked bytes: update the checksums and pass them on. */
@@ -207,6 +291,8 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
 {
     unpack_ctx *u;
     const rk_codec *codec;
+    rk_keys keys;
+    rk_cbc cbc;
     rk_status st;
 
     /* This entry is now unpacked; rk_reader_next need not do it. */
@@ -214,8 +300,18 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
         free(r->skipped);
         r->skipped = NULL;
     }
-    if (e->encrypted || e->split)
+    memset(&keys, 0, sizeof keys);
+    if (e->split)
         return RK_E_UNSUPPORTED;
+    if (e->encrypted) {
+        if (e->crypt.method != RK_CRYPT_AES256 &&
+            e->crypt.method != RK_CRYPT_AES128)
+            return RK_E_UNSUPPORTED;
+        st = rk_reader_keys(r, &e->crypt, &keys);
+        if (st != RK_OK)
+            return st;
+        rk_cbc_init(&cbc, &e->crypt, &keys);
+    }
     codec = rk_codec_find(e);
     if (!codec)
         return RK_E_UNSUPPORTED;
@@ -235,6 +331,7 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
     u->left = e->packed_size;
     u->sink = sink;
     u->sink_ctx = ctx;
+    u->cbc = e->encrypted ? &cbc : NULL;
     u->use_blake2 = e->has_blake2;
     if (u->use_blake2)
         rk_blake2sp_init(&u->b2);
@@ -251,15 +348,34 @@ rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
         st = codec->unpack(&a);
     }
 
-    /* Compare the checksums of the unpacked bytes. */
-    if (st == RK_OK && e->has_crc && u->crc != e->data_crc)
-        st = RK_E_CRC;
+    /*
+     * Compare the checksums of the unpacked bytes. With the tweak flag,
+     * the stored checksums are changed with the key. A wrong password
+     * without a check value shows here, as a checksum error.
+     */
+    if (st == RK_OK && e->has_crc) {
+        uint32_t crc = e->encrypted && e->crypt.tweak
+                     ? rk_rar5_tweak_crc(&keys, u->crc) : u->crc;
+        if (crc != e->data_crc)
+            st = RK_E_CRC;
+    }
     if (st == RK_OK && e->has_blake2) {
         uint8_t h[32];
         rk_blake2sp_final(&u->b2, h);
+        if (e->encrypted && e->crypt.tweak)
+            rk_rar5_tweak_hash(&keys, h, h);
         if (memcmp(h, e->blake2, 32) != 0)
             st = RK_E_CRC;
     }
+    /*
+     * Without a check value, a wrong password gives bad data. Report
+     * a checksum or data error in such an entry as a password error.
+     */
+    if (e->encrypted && !e->crypt.has_check &&
+        (st == RK_E_CRC || st == RK_E_FORMAT))
+        st = RK_E_PASSWORD;
+    if (e->encrypted)
+        memset(&keys, 0, sizeof keys);
     free(u);
     return st;
 }

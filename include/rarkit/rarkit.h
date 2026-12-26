@@ -33,7 +33,8 @@ typedef enum rk_status {
     RK_E_CRC         = -3, /* a header or data checksum does not match */
     RK_E_UNSUPPORTED = -4, /* a valid feature that rarkit cannot handle */
     RK_E_NOMEM       = -5,
-    RK_E_ARG         = -6  /* the caller gave a bad argument */
+    RK_E_ARG         = -6, /* the caller gave a bad argument */
+    RK_E_PASSWORD    = -7  /* the password is missing or wrong */
 } rk_status;
 
 /* Return a short text for a status code. */
@@ -46,6 +47,25 @@ enum {
 };
 
 #define RK_NAME_MAX 4096
+
+/* Encryption methods (rk_crypt.method). */
+enum {
+    RK_CRYPT_NONE   = 0,
+    RK_CRYPT_AES256 = 1,   /* RAR 5.0 */
+    RK_CRYPT_AES128 = 2,   /* RAR 3.x and 4.x */
+    RK_CRYPT_OLD    = 3    /* RAR 1.5 and 2.0 ciphers: not supported */
+};
+
+/* How the data of an entry is encrypted. */
+typedef struct rk_crypt {
+    unsigned method;      /* RK_CRYPT_* */
+    unsigned kdf_count;   /* RAR 5.0: binary log of the KDF iterations */
+    uint8_t  salt[16];    /* 16 bytes (RAR 5.0) or 8 bytes (RAR 3.x) */
+    uint8_t  iv[16];      /* RAR 5.0: the AES IV */
+    uint8_t  check[12];   /* RAR 5.0: password check value */
+    int      has_check;
+    int      tweak;       /* RAR 5.0: checksums are changed with the key */
+} rk_crypt;
 
 /*
  * One file or directory in an archive. The reader fills all fields.
@@ -75,7 +95,8 @@ typedef struct rk_entry {
     int       has_blake2;
     uint8_t   blake2[32];
 
-    int       encrypted;
+    int       encrypted;         /* the data is encrypted: see crypt */
+    rk_crypt  crypt;
     int       split;             /* data continues in another volume */
     uint64_t  redir_type;        /* 0 if not a link */
     char      redir_target[RK_NAME_MAX];
@@ -101,6 +122,11 @@ typedef struct rk_reader {
     const struct rk_codec       *state_codec;
     void                        *codec_state;
     rk_entry                    *skipped;   /* last entry, not yet unpacked */
+
+    /* Encryption (internal). */
+    char                        *password;  /* NULL if none was given */
+    struct rk_keycache          *keys;      /* the last keys made */
+    struct rk_cbc               *head_cbc;  /* set if headers are encrypted */
 } rk_reader;
 
 /*
@@ -108,10 +134,23 @@ typedef struct rk_reader {
  * selects the format and reads the main archive header.
  *   r  - receives the reader state.
  *   fp - a binary stream, open for reading and seekable.
- * Returns RK_OK, or an error. RK_E_UNSUPPORTED is returned for archives
- * with encrypted headers.
+ * Returns RK_OK, or an error. RK_E_PASSWORD is returned for archives
+ * with encrypted headers: use rk_reader_open_password. After an error,
+ * the reader holds no memory; rk_reader_close is not necessary.
  */
 rk_status rk_reader_open(rk_reader *r, FILE *fp);
+
+/*
+ * Open an archive with a password, for encrypted files and encrypted
+ * headers. Then use the reader as after rk_reader_open.
+ *   r        - receives the reader state.
+ *   fp       - a binary stream, open for reading and seekable.
+ *   password - UTF-8, zero ended, or NULL.
+ * Returns RK_OK, RK_E_PASSWORD if the headers are encrypted and the
+ * password is missing or wrong, or another error.
+ */
+rk_status rk_reader_open_password(rk_reader *r, FILE *fp,
+                                  const char *password);
 
 /*
  * Read the next file or directory entry. The data is not read. Service
@@ -136,7 +175,8 @@ typedef int (*rk_sink_fn)(void *ctx, const void *data, size_t len);
  * archive order. rk_reader_next unpacks a skipped solid entry without
  * output, because the next entry needs its dictionary.
  *
- * Returns RK_OK, RK_E_CRC, RK_E_UNSUPPORTED, or another error.
+ * Returns RK_OK, RK_E_CRC, RK_E_PASSWORD (an encrypted file, and the
+ * password is missing or wrong), RK_E_UNSUPPORTED, or another error.
  */
 rk_status rk_reader_unpack(rk_reader *r, const rk_entry *e,
                            rk_sink_fn sink, void *ctx);
@@ -165,6 +205,11 @@ typedef struct rk_writer {
     unsigned long                count;   /* entries added */
     int                          solid_started; /* a file was compressed */
     void                        *pack_state;    /* solid encoder state */
+    char                        *password;      /* NULL: no encryption */
+    int                          encrypt_headers;
+    struct rk_keycache          *keys;          /* keys of the archive salt */
+    rk_crypt                     crypt;         /* salt and check value */
+    struct rk_cbc               *head_cbc;      /* set if headers are encrypted */
 } rk_writer;
 
 /*
@@ -198,6 +243,19 @@ rk_status rk_writer_set_level(rk_writer *w, int level);
  * Returns RK_OK, RK_E_ARG if entries were added, or RK_E_IO.
  */
 rk_status rk_writer_set_solid(rk_writer *w, int solid);
+
+/*
+ * Encrypt the data of the files that are added next, and optionally all
+ * headers (file names too). Call it before the first rk_writer_add.
+ * RAR 5.0 archives use AES-256, RAR 4.x archives use AES-128.
+ *   w        - the writer.
+ *   password - UTF-8, zero ended, 1 to 127 characters.
+ *   headers  - nonzero to encrypt the headers too.
+ * Returns RK_OK, RK_E_ARG if entries were added or the password is not
+ * valid, RK_E_IO, or RK_E_NOMEM.
+ */
+rk_status rk_writer_set_password(rk_writer *w, const char *password,
+                                 int headers);
 
 /* A source that gives file data. Returns bytes read, 0 at end, -1 on error. */
 typedef long (*rk_source_fn)(void *ctx, void *buf, size_t len);

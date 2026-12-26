@@ -16,11 +16,13 @@ run on old and new systems.
 - Extracts compressed files of each RAR compression version (1.5, 2.0,
   2.9 and 5.0), also from solid archives.
 - Checks each file with CRC32 or BLAKE2sp.
+- Encrypts and decrypts archives with a password (AES), also with
+  encrypted file names. 7-Zip opens them.
 
 ## What it does not do yet
 
-- It does not read encrypted archives, multivolume archives or archives
-  from RAR 1.3 and earlier.
+- It does not read multivolume archives or archives from RAR 1.3 and
+  earlier.
 
 ## Quick start
 
