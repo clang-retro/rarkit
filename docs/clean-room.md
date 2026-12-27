@@ -88,7 +88,7 @@ The technotes give the encryption headers and records, but not the key
 functions. The RAR 5.0 technote sends readers to the UnRAR source for
 the check value. The key functions and the cipher modes are **A** facts,
 checked only by decrypting archives from the wild with a known password
-(see [format-sources.md](format-sources.md), "Encryption"). The
+(refer to [format-sources.md](format-sources.md), "Encryption"). The
 cryptography itself (SHA, HMAC, PBKDF2, AES) is written from the public
 standards. Encrypted archives that rarkit makes are checked with the
 rarkit reader and 7-Zip. unrar reads only the stored encrypted archive
